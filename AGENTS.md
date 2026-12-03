@@ -100,6 +100,8 @@ WAYLAND_DISPLAY=wayland-2 foot &
 
 ## Key Concepts
 
+**Monitor policy (current):** saved profiles are defaults for physical head appearance/reconnect only. Same-head settings changes are session-local and must neither schedule a restore nor overwrite saved profiles. Only `save-monitors` persists a layout. This supersedes older auto-save/enforcement descriptions below.
+
 - **SplitNode**: Binary tree. Leaves are `Frame`s, interior nodes are `Split`s with orientation + ratio.
 - **Frame**: A cell that holds 0+ windows as tabs. Empty frames are valid and render as bordered outlines.
 - **Workspace**: Owns a SplitNode tree, assigned to an Output by preferred output name.

@@ -1464,6 +1464,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
             Event::Head { head } => {
                 let hid = head.id().protocol_id() as u64;
                 log::info!("Output management: new head id={hid}");
+                state.monitors.head_membership_changed = true;
                 state.output_head_proxies.insert(hid, head);
                 state
                     .monitors
@@ -1492,8 +1493,8 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                 // the flap detector. A set that keeps reappearing on its own
                 // (failing link, flaky dock) gets quarantined so we stop
                 // chasing it — even when each individual apply "succeeds".
-                let is_reappearance =
-                    state.monitors.last_set_key.as_deref() != Some(set_key.as_str());
+                let is_reappearance = std::mem::take(&mut state.monitors.head_membership_changed)
+                    || state.monitors.last_set_key.as_deref() != Some(set_key.as_str());
                 let quarantined = if is_reappearance {
                     state.monitors.reset_attempts_except(&set_key);
                     if state
@@ -1527,17 +1528,15 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                     return;
                 }
 
-                // Case 2: we have a saved profile. It is authoritative.
-                // Reapply if the live state diverges from it. We never
-                // overwrite the saved profile from a Done event; explicit
-                // user save is a separate path (`notion-ctl save-monitors`).
+                // Profiles are reconnect defaults. A settings-only Done on the
+                // same physical heads is not a request to restore or persist.
                 if let Some(target) = state.monitors.profiles.get(&set_key).cloned() {
                     if target == snap {
                         // Live already matches saved. Nothing to do; clear any
                         // stale failure bookkeeping and drop a pending apply.
                         state.monitors.clear_failure(&set_key);
                         state.monitors.clear_pending_apply();
-                    } else if state.monitors.attempts_exhausted(&set_key) {
+                    } else if !is_reappearance || state.monitors.attempts_exhausted(&set_key) {
                         // We tried MAX_APPLY_ATTEMPTS times and the compositor
                         // kept rejecting. Stop looping until the topology
                         // changes again (which resets the counter).
@@ -1621,6 +1620,7 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for AppData {
             Event::Scale { scale } => head.scale_fixed = (scale * 120_000.0) as i32,
             Event::Finished => {
                 state.monitors.heads.remove(&hid);
+                state.monitors.head_membership_changed = true;
                 state.output_head_proxies.remove(&hid);
             }
         }

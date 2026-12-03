@@ -4,15 +4,13 @@
 //! layouts, recording user edits.
 //!
 //! Behavior:
-//! - First time a given set of EDID descriptors is seen: do nothing, just
-//!   record whatever the compositor's defaults are as the profile.
+//! - First time a set is seen without a saved profile: leave it alone.
 //! - Subsequent appearances of the same set: apply the saved profile.
-//! - User changes layout via `wdisplays` / similar: the new layout is saved
-//!   automatically (no time gate).
+//! - Live edits are accepted for this session. Only explicit save persists them.
 //! - Suspend/resume: the EDID set does not change, so no apply is triggered;
 //!   layout is preserved.
 //!
-//! Applies are **debounced**: a divergence from the saved profile schedules a
+//! Restores are **debounced**: a diverging profile on a set appearance schedules a
 //! pending apply (`schedule_apply`) with a settle deadline; every topology
 //! change pushes the deadline forward (`bump_pending_deadline`). The main loop
 //! fires it only once the topology has been quiet for `SETTLE_DELAY`. This
@@ -228,6 +226,8 @@ pub struct Monitors {
     /// The set key we last observed in a complete `Done` event, or `None`
     /// before the first `Done`.
     pub last_set_key: Option<SetKey>,
+    /// Also detect unplug/replug coalesced into a single Done with the same EDIDs.
+    pub head_membership_changed: bool,
     /// If `Some(key)`, we issued an apply for this set key and are waiting
     /// for the compositor to ack it. The next `Done` for this set key will
     /// be treated as confirmation, not as a user edit.

@@ -214,13 +214,10 @@ descriptors of the connected monitors.
 
 Behaviour:
 
-- First time a given set of monitors is seen: whatever the compositor picked
-  is recorded as the initial profile.
-- Subsequent appearances of the same set: the saved profile is applied
-  instantly (no flicker, no waiting).
-- Edit the layout interactively with `wdisplays` (or any other
-  wlr-output-management client) and notion-river will save the new layout
-  for that set immediately.
+- At startup or after reconnecting monitors, a saved profile is restored once
+  the outputs settle. With no saved profile, the current layout is left alone.
+- Live changes from `wdisplays` or another output-management client are kept
+  for the session. Run `notion-ctl save-monitors` to use them on reconnect.
 - Suspend/resume preserves layout — the EDID set doesn't change, so no apply
   is triggered.
 
