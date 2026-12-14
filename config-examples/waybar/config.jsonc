@@ -106,7 +106,7 @@
     },
 
     "custom/swap": {
-        "exec": "free -m | awk '/Swap:/{pct=int($3/$2*100); if(pct>80) cls=\"critical\"; else if(pct>50) cls=\"warning\"; else cls=\"normal\"; printf \"{\\\"text\\\":\\\"SWP %s%%\\\",\\\"class\\\":\\\"%s\\\",\\\"tooltip\\\":\\\"Swap: %dM/%dM\\\"}\\n\", pct, cls, $3, $2}'",
+        "exec": "LC_ALL=C free -m | awk '/Swap:/{if($2<=0){print \"{\\\"text\\\":\\\"SWP off\\\",\\\"class\\\":\\\"normal\\\",\\\"tooltip\\\":\\\"Swap disabled\\\"}\"; exit} pct=int($3/$2*100); if(pct>80) cls=\"critical\"; else if(pct>50) cls=\"warning\"; else cls=\"normal\"; printf \"{\\\"text\\\":\\\"SWP %s%%\\\",\\\"class\\\":\\\"%s\\\",\\\"tooltip\\\":\\\"Swap: %dM/%dM\\\"}\\n\", pct, cls, $3, $2}'",
         "return-type": "json",
         "interval": 30
     },

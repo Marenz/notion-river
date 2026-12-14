@@ -8,7 +8,8 @@ export MOZ_ENABLE_WAYLAND=1
 export ELECTRON_OZONE_PLATFORM_HINT=wayland
 
 # Source user's autostart for env vars (XKB layout etc.) BEFORE starting River
-AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/river/autostart"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+AUTOSTART="$CONFIG_DIR/river/autostart"
 if [ -f "$AUTOSTART" ]; then
     . "$AUTOSTART"
 fi
@@ -16,11 +17,22 @@ fi
 # Defaults if autostart didn't set them
 export XKB_DEFAULT_LAYOUT="${XKB_DEFAULT_LAYOUT:-us}"
 
-# Use user's init script if it exists, otherwise run notion-river directly
-if [ -x "$HOME/.config/river/init" ]; then
-    exec river -c "$HOME/.config/river/init"
-elif [ -f "$HOME/.config/river/init" ]; then
-    exec river -c "sh $HOME/.config/river/init"
+# Quote a path safely for River's `sh -c <cmd>` init invocation.
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Use user's init script if it exists, otherwise fall back to the packaged
+# river-init (so first-run config setup and crash-restart loop work out of the
+# box), and finally plain notion-river.
+USER_INIT="$CONFIG_DIR/river/init"
+PACKAGED_INIT="/usr/share/notion-river/examples/river-init"
+if [ -x "$USER_INIT" ]; then
+    exec river -c "$(sh_quote "$USER_INIT")"
+elif [ -f "$USER_INIT" ]; then
+    exec river -c "sh $(sh_quote "$USER_INIT")"
+elif [ -x "$PACKAGED_INIT" ]; then
+    exec river -c "$(sh_quote "$PACKAGED_INIT")"
 else
     exec river -c notion-river
 fi

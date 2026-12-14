@@ -40,21 +40,23 @@ if [ "$#" -gt 0 ]; then
             # Pass the full file name: gtk-launch only appends ".desktop" when
             # the ID lacks that suffix, so IDs like "org.telegram.desktop"
             # would otherwise resolve to a nonexistent file.
-            [ -n "$id" ] && setsid gtk-launch "$id.desktop" >/dev/null 2>&1 &
+            [ -n "$id" ] && setsid gtk-launch -- "$id.desktop" </dev/null >/dev/null 2>&1 &
             ;;
     esac
     exit 0
 fi
 
 notion-ctl list-windows 2>/dev/null | python3 -c '
-import json, os, sys
+import json, os, shutil, sys
 
 US = "\x1f"
 NUL = "\0"
 
+def clean(s):
+    return str(s).replace(NUL, " ").replace(US, " ").replace("\n", " ").replace("\r", " ")
+
 def row(label, info, meta=""):
-    meta = meta.replace(NUL, " ").replace(US, " ").replace("\n", " ")
-    sys.stdout.write(f"{label}{NUL}info{US}{info}{US}meta{US}{meta}\n")
+    sys.stdout.write(f"{clean(label)}{NUL}info{US}{clean(info)}{US}meta{US}{clean(meta)}\n")
 
 # --- open windows ---
 try:
@@ -90,6 +92,8 @@ for base in roots:
                 continue
             seen.add(desktop_id)
             name = None
+            entry_type = None
+            try_exec = None
             search_terms = [desktop_id]
             skip = False
             in_main = False
@@ -104,6 +108,10 @@ for base in roots:
                             continue
                         if line.startswith("Name=") and name is None:
                             name = line[5:]
+                        elif line.startswith("Type="):
+                            entry_type = line[5:].strip()
+                        elif line.startswith("TryExec="):
+                            try_exec = line[8:].strip()
                         elif line.startswith(("Exec=", "GenericName=", "Keywords=", "Comment=", "Name[")):
                             search_terms.append(line.partition("=")[2])
                         elif line.startswith("NoDisplay=") and line[10:].strip().lower() == "true":
@@ -112,6 +120,10 @@ for base in roots:
                             skip = True
             except OSError:
                 continue
+            if entry_type not in (None, "Application"):
+                skip = True
+            if try_exec and not (os.path.isabs(try_exec) and os.access(try_exec, os.X_OK)) and not shutil.which(try_exec):
+                skip = True
             if name and not skip:
                 apps.append((name, desktop_id, " ".join(search_terms)))
 

@@ -1,16 +1,27 @@
 #!/bin/sh
 # Adjust volume and send to wob for OSD display.
 # Usage: notion-volume up|down|mute
+set -eu
 
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
 WOB_SOCK="$XDG_RUNTIME_DIR/wob.sock"
 
-case "$1" in
-    up)   wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+ ;;
+case "${1:-}" in
+    up)   wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ ;;
     down) wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
     mute) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
     *)    exit 1 ;;
 esac
 
-# Get current volume and send to wob
-vol=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ | awk '{printf "%.0f", $2 * 100}')
-[ -p "$WOB_SOCK" ] && echo "$vol" > "$WOB_SOCK"
+# Get current volume (0 when muted) and send to wob without hanging if wob is
+# not reading the FIFO.
+vol_line=$(wpctl get-volume @DEFAULT_AUDIO_SINK@)
+case "$vol_line" in
+    *MUTED*) vol=0 ;;
+    *)       vol=$(printf '%s\n' "$vol_line" | awk '{v=int($2 * 100 + 0.5); if (v > 100) v = 100; print v}') ;;
+esac
+
+if [ -p "$WOB_SOCK" ]; then
+    # Use a short timeout so a stale FIFO with no reader never hangs forever.
+    timeout 0.2 sh -c 'printf "%s\n" "$1" > "$2"' _ "$vol" "$WOB_SOCK" 2>/dev/null || true
+fi

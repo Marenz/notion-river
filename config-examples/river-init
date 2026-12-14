@@ -26,6 +26,7 @@ if [ -f "$EXAMPLES/config.toml" ] && [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/n
     echo "Installed notion-river config from $EXAMPLES/config.toml"
 fi
 if [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/river/autostart" ] && [ -f "$EXAMPLES/autostart" ]; then
+    mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/river"
     cp "$EXAMPLES/autostart" "${XDG_CONFIG_HOME:-$HOME/.config}/river/autostart"
     echo "Installed river autostart from $EXAMPLES/autostart"
 fi

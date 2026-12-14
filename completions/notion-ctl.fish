@@ -20,7 +20,8 @@ function __notion_ctl_app_ids
 end
 
 function __notion_ctl_bound_app_ids
-    set -l f ~/.config/notion-river/bindings.json
+    set -l cfg_dir (set -q XDG_CONFIG_HOME; and echo $XDG_CONFIG_HOME; or echo ~/.config)
+    set -l f "$cfg_dir/notion-river/bindings.json"
     if type -q jq; and test -r $f
         jq -r '.bindings | keys[]' $f 2>/dev/null
     else
@@ -38,7 +39,7 @@ end
 
 function __notion_ctl_identifiers
     if type -q jq
-        notion-ctl list-windows 2>/dev/null | jq -r '.[] | "\(.identifier)\t[\(.workspace // "float")] \(.title) (\(.app_id))"' 2>/dev/null
+        notion-ctl list-windows 2>/dev/null | jq -r '.[] | select(.identifier != null) | "\(.identifier)\t[\(.workspace // "float")] \(.title) (\(.app_id))"' 2>/dev/null
     else
         notion-ctl list-windows 2>/dev/null | string match -arg '"identifier":"([^"]*)"'
     end
@@ -61,6 +62,9 @@ complete -c notion-ctl -n '__fish_use_subcommand' -a unbind -d 'Remove app bindi
 complete -c notion-ctl -n '__fish_use_subcommand' -a set-fixed-dimensions -d 'Force window dimensions for app'
 complete -c notion-ctl -n '__fish_use_subcommand' -a save-monitors -d 'Save current monitor layout'
 complete -c notion-ctl -n '__fish_use_subcommand' -a forget-monitors -d 'Forget saved monitor layout'
+complete -c notion-ctl -n '__fish_use_subcommand' -a toggle-floating-split -d 'Toggle floating mode on focused split'
+complete -c notion-ctl -n '__fish_use_subcommand' -a set-log-level -d 'Set daemon log level at runtime'
+complete -c notion-ctl -n '__fish_use_subcommand' -a get-log-level -d 'Print current daemon log level'
 
 # Arguments
 complete -c notion-ctl -n '__notion_ctl_arg subscribe-workspace 1' -a '(__notion_ctl_workspaces)'
@@ -77,3 +81,4 @@ complete -c notion-ctl -n '__notion_ctl_arg bind 4' -d 'WxH (e.g. 1920x1080)'
 complete -c notion-ctl -n '__notion_ctl_arg unbind 1' -a '(__notion_ctl_bound_app_ids)'
 complete -c notion-ctl -n '__notion_ctl_arg set-fixed-dimensions 1' -a '(__notion_ctl_app_ids)'
 complete -c notion-ctl -n '__notion_ctl_arg set-fixed-dimensions 2' -a 'clear' -d 'Remove fixed dimensions'
+complete -c notion-ctl -n '__notion_ctl_arg set-log-level 1' -a 'error warn info debug trace' -d 'Log level'
