@@ -23,5 +23,6 @@ esac
 
 if [ -p "$WOB_SOCK" ]; then
     # Use a short timeout so a stale FIFO with no reader never hangs forever.
+    # shellcheck disable=SC2016
     timeout 0.2 sh -c 'printf "%s\n" "$1" > "$2"' _ "$vol" "$WOB_SOCK" 2>/dev/null || true
 fi

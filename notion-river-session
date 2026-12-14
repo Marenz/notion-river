@@ -11,6 +11,7 @@ export ELECTRON_OZONE_PLATFORM_HINT=wayland
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 AUTOSTART="$CONFIG_DIR/river/autostart"
 if [ -f "$AUTOSTART" ]; then
+    # shellcheck source=/dev/null
     . "$AUTOSTART"
 fi
 

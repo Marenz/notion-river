@@ -38,6 +38,7 @@ fi
 # ── Source user-specific autostart (keyboard layout, apps, etc.) ──
 AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/river/autostart"
 if [ -f "$AUTOSTART" ]; then
+    # shellcheck source=/dev/null
     . "$AUTOSTART"
 fi
 
