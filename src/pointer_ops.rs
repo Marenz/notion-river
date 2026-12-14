@@ -350,12 +350,14 @@ impl WindowManager {
             dy: i32,
         }
         struct TiledResizeCmd {
+            workspace_id: WorkspaceId,
             pointer_x: i32,
             pointer_y: i32,
             h_boundary_path: Option<Vec<bool>>,
             v_boundary_path: Option<Vec<bool>>,
         }
         struct FloatResizeCmd {
+            workspace_id: WorkspaceId,
             split_path: Vec<bool>,
             first_half: bool,
             grab_left: bool,
@@ -405,6 +407,7 @@ impl WindowManager {
                     // Tiled moves show preview overlay — handled elsewhere
                 }
                 SeatOp::Resize {
+                    workspace_id,
                     h_boundary_path,
                     v_boundary_path,
                     ..
@@ -412,6 +415,7 @@ impl WindowManager {
                     let cur_x = s.op_start_pointer_x + s.op_dx;
                     let cur_y = s.op_start_pointer_y + s.op_dy;
                     tiled_resizes.push(TiledResizeCmd {
+                        workspace_id: *workspace_id,
                         pointer_x: cur_x,
                         pointer_y: cur_y,
                         h_boundary_path: h_boundary_path.clone(),
@@ -419,6 +423,7 @@ impl WindowManager {
                     });
                 }
                 SeatOp::ResizeEmpty {
+                    workspace_id,
                     h_boundary_path,
                     v_boundary_path,
                     ..
@@ -426,6 +431,7 @@ impl WindowManager {
                     let cur_x = s.op_start_pointer_x + s.op_dx;
                     let cur_y = s.op_start_pointer_y + s.op_dy;
                     tiled_resizes.push(TiledResizeCmd {
+                        workspace_id: *workspace_id,
                         pointer_x: cur_x,
                         pointer_y: cur_y,
                         h_boundary_path: h_boundary_path.clone(),
@@ -433,6 +439,7 @@ impl WindowManager {
                     });
                 }
                 SeatOp::ResizeFloat {
+                    workspace_id,
                     split_path,
                     first_half,
                     grab_left,
@@ -441,10 +448,12 @@ impl WindowManager {
                     grab_bottom,
                     start_rect,
                     start_area,
+                    ..
                 } => {
                     let cur_x = s.op_start_pointer_x + s.op_dx;
                     let cur_y = s.op_start_pointer_y + s.op_dy;
                     float_resizes.push(FloatResizeCmd {
+                        workspace_id: *workspace_id,
                         split_path: split_path.clone(),
                         first_half: *first_half,
                         grab_left: *grab_left,
@@ -472,13 +481,14 @@ impl WindowManager {
         // Apply tiled resizes
         let gap = self.config.general.gap as i32;
         for cmd in tiled_resizes {
-            let ws_idx = self.workspaces.focused_workspace.0;
-            let area = {
-                let ws = &self.workspaces.workspaces[ws_idx];
-                ws.active_output
-                    .and_then(|oid| self.workspaces.output(oid))
-                    .map(|o| o.usable_rect())
-            };
+            let ws_idx = cmd.workspace_id.0;
+            let area = self
+                .workspaces
+                .workspaces
+                .get(ws_idx)
+                .and_then(|ws| ws.active_output)
+                .and_then(|oid| self.workspaces.output(oid))
+                .map(|o| o.usable_rect());
             if let Some(area) = area {
                 let ws = &mut self.workspaces.workspaces[ws_idx];
                 let has_paths = cmd.h_boundary_path.is_some() || cmd.v_boundary_path.is_some();
@@ -537,24 +547,30 @@ impl WindowManager {
             } else {
                 cmd.start_rect.y + cmd.start_rect.height
             };
-            let ws_idx = self.workspaces.focused_workspace.0;
-            let ws = &mut self.workspaces.workspaces[ws_idx];
-            ws.root.set_floating_half_edges(
-                &cmd.split_path,
-                cmd.first_half,
-                left,
-                right,
-                top,
-                bottom,
-            );
+            if let Some(ws) = self.workspaces.workspaces.get_mut(cmd.workspace_id.0) {
+                ws.root.set_floating_half_edges(
+                    &cmd.split_path,
+                    cmd.first_half,
+                    left,
+                    right,
+                    top,
+                    bottom,
+                );
+            }
         }
     }
 
     /// Build a floating-half resize op for `frame_id` if it sits inside a
     /// floating split, capturing which half and which edges the pointer grabs.
-    pub fn begin_floating_resize(&self, frame_id: FrameId, px: i32, py: i32) -> Option<SeatOp> {
+    pub fn begin_floating_resize(
+        &self,
+        workspace_id: WorkspaceId,
+        frame_id: FrameId,
+        px: i32,
+        py: i32,
+    ) -> Option<SeatOp> {
         let gap = self.config.general.gap as i32;
-        let ws = self.workspaces.focused_workspace();
+        let ws = self.workspaces.workspaces.get(workspace_id.0)?;
         let output = ws
             .active_output
             .and_then(|oid| self.workspaces.output(oid))?;
@@ -571,6 +587,8 @@ impl WindowManager {
         let grab_bottom = !grab_top;
 
         Some(SeatOp::ResizeFloat {
+            workspace_id,
+            frame_id,
             split_path,
             first_half,
             grab_left,
@@ -584,9 +602,17 @@ impl WindowManager {
 
     /// Determine which resize axes are active based on pointer proximity
     /// to split boundaries. Returns (resize_h, resize_v).
-    pub fn detect_resize_axes(&self, frame_id: FrameId, px: i32, py: i32) -> (bool, bool) {
+    pub fn detect_resize_axes(
+        &self,
+        workspace_id: WorkspaceId,
+        frame_id: FrameId,
+        px: i32,
+        py: i32,
+    ) -> (bool, bool) {
         let gap = self.config.general.gap as i32;
-        let ws = self.workspaces.focused_workspace();
+        let Some(ws) = self.workspaces.workspaces.get(workspace_id.0) else {
+            return (true, true);
+        };
         let output = match ws.active_output.and_then(|oid| self.workspaces.output(oid)) {
             Some(o) => o,
             None => return (true, true),

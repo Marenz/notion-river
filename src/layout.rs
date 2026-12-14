@@ -648,12 +648,28 @@ impl SplitNode {
     }
 
     /// Adjust the split ratio of the nearest ancestor split in the given direction.
+    #[allow(dead_code)]
     pub fn resize_frame(&mut self, target_id: FrameId, direction: Direction, delta: f32) -> bool {
+        !self
+            .resize_frame_affected(target_id, direction, delta)
+            .is_empty()
+    }
+
+    /// Like [`SplitNode::resize_frame`], but returns all frame ids inside the
+    /// split whose ratio changed (empty if no matching non-floating ancestor
+    /// split existed).
+    pub fn resize_frame_affected(
+        &mut self,
+        target_id: FrameId,
+        direction: Direction,
+        delta: f32,
+    ) -> Vec<FrameId> {
         match self {
-            SplitNode::Leaf(_) => false,
+            SplitNode::Leaf(_) => Vec::new(),
             SplitNode::Split {
                 orientation,
                 ratio,
+                floating,
                 first,
                 second,
                 ..
@@ -663,36 +679,37 @@ impl SplitNode {
                     Direction::Up | Direction::Down => *orientation == Orientation::Vertical,
                 };
 
-                if axis_matches {
-                    let in_first = first.contains_frame(target_id);
-                    let in_second = second.contains_frame(target_id);
-
-                    if in_first || in_second {
-                        // Try to recurse first
-                        let handled = if in_first {
-                            first.resize_frame(target_id, direction, delta)
-                        } else {
-                            second.resize_frame(target_id, direction, delta)
-                        };
-
-                        if !handled {
-                            // Absolute direction: Up/Left always shrinks the
-                            // first child (moves boundary up/left).
-                            // Down/Right always grows first child.
-                            let adjustment = match direction {
-                                Direction::Left | Direction::Up => -delta,
-                                Direction::Right | Direction::Down => delta,
-                            };
-                            *ratio = (*ratio + adjustment).clamp(0.1, 0.9);
-                            return true;
-                        }
-                        return handled;
-                    }
+                let in_first = first.contains_frame(target_id);
+                let in_second = !in_first && second.contains_frame(target_id);
+                if !in_first && !in_second {
+                    return Vec::new();
                 }
 
-                // Axis doesn't match or target not found, recurse
-                first.resize_frame(target_id, direction, delta)
-                    || second.resize_frame(target_id, direction, delta)
+                // Recurse into the child containing target_id first so the
+                // deepest matching non-floating split handles the resize.
+                let affected = if in_first {
+                    first.resize_frame_affected(target_id, direction, delta)
+                } else {
+                    second.resize_frame_affected(target_id, direction, delta)
+                };
+                if !affected.is_empty() {
+                    return affected;
+                }
+
+                // Floating splits ignore `ratio`; let any outer non-floating
+                // ancestor handle the keyboard resize instead.
+                if *floating || !axis_matches {
+                    return Vec::new();
+                }
+
+                // Absolute direction: Up/Left always shrinks the first child
+                // (moves boundary up/left); Down/Right always grows it.
+                let adjustment = match direction {
+                    Direction::Left | Direction::Up => -delta,
+                    Direction::Right | Direction::Down => delta,
+                };
+                *ratio = (*ratio + adjustment).clamp(0.1, 0.9);
+                self.all_frame_ids()
             }
         }
     }
@@ -1369,6 +1386,45 @@ impl SplitNode {
         }
     }
 
+    /// Collect all frame ids inside the subtree reached by `path`
+    /// (`true` = first child, `false` = second child).
+    pub fn frame_ids_at_path(&self, path: &[bool]) -> Vec<FrameId> {
+        if path.is_empty() {
+            return self.all_frame_ids();
+        }
+        match self {
+            SplitNode::Leaf(_) => Vec::new(),
+            SplitNode::Split { first, second, .. } => {
+                if path[0] {
+                    first.frame_ids_at_path(&path[1..])
+                } else {
+                    second.frame_ids_at_path(&path[1..])
+                }
+            }
+        }
+    }
+
+    /// Collect all frame ids inside one half (`first_half`) of the split reached
+    /// by `path`. Used to find which frames resize during a floating-split drag.
+    pub fn frame_ids_in_half(&self, path: &[bool], first_half: bool) -> Vec<FrameId> {
+        match self {
+            SplitNode::Leaf(_) => Vec::new(),
+            SplitNode::Split { first, second, .. } => {
+                if path.is_empty() {
+                    if first_half {
+                        first.all_frame_ids()
+                    } else {
+                        second.all_frame_ids()
+                    }
+                } else if path[0] {
+                    first.frame_ids_in_half(&path[1..], first_half)
+                } else {
+                    second.frame_ids_in_half(&path[1..], first_half)
+                }
+            }
+        }
+    }
+
     /// Adjust ratio by frame id (used in tests and keyboard resize).
     #[cfg(test)]
     pub fn adjust_ratio(&mut self, target_id: FrameId, dx: f32, dy: f32) -> bool {
@@ -1994,5 +2050,73 @@ mod tests {
             }
             _ => panic!("Expected split"),
         }
+    }
+
+    #[test]
+    fn frame_ids_at_path_and_in_half_scope_to_subtree() {
+        // Layout: [ left | (top_right / bottom_right) ]
+        let mut tree = SplitNode::hsplit(0.5);
+        let initial = tree.all_frame_ids();
+        let left = initial[0];
+        let top_right = initial[1];
+        let bottom_right = tree
+            .split_frame(top_right, Orientation::Vertical, 0.5)
+            .unwrap();
+
+        assert_eq!(tree.frame_ids_at_path(&[]), vec![left, top_right, bottom_right]);
+        assert_eq!(tree.frame_ids_at_path(&[true]), vec![left]);
+        assert_eq!(tree.frame_ids_at_path(&[false]), vec![top_right, bottom_right]);
+        assert_eq!(tree.frame_ids_at_path(&[false, true]), vec![top_right]);
+        assert!(tree.frame_ids_at_path(&[true, false]).is_empty());
+
+        assert_eq!(tree.frame_ids_in_half(&[], true), vec![left]);
+        assert_eq!(
+            tree.frame_ids_in_half(&[], false),
+            vec![top_right, bottom_right]
+        );
+        assert_eq!(tree.frame_ids_in_half(&[false], true), vec![top_right]);
+        assert_eq!(tree.frame_ids_in_half(&[false], false), vec![bottom_right]);
+    }
+
+    #[test]
+    fn resize_frame_affected_returns_only_resized_split_frames() {
+        // Layout: [ left | (top_right / bottom_right) ]
+        let mut tree = SplitNode::hsplit(0.5);
+        let initial = tree.all_frame_ids();
+        let left = initial[0];
+        let top_right = initial[1];
+        let bottom_right = tree
+            .split_frame(top_right, Orientation::Vertical, 0.5)
+            .unwrap();
+
+        // Resizing top_right vertically affects only top_right + bottom_right, not left.
+        let v_affected = tree.resize_frame_affected(top_right, Direction::Down, 0.05);
+        assert_eq!(v_affected, vec![top_right, bottom_right]);
+
+        // Resizing top_right horizontally walks up to the root hsplit and affects all three.
+        let h_affected = tree.resize_frame_affected(top_right, Direction::Left, 0.05);
+        assert_eq!(h_affected, vec![left, top_right, bottom_right]);
+    }
+
+    #[test]
+    fn resize_frame_affected_skips_floating_splits() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        // [ left | floating_split(top_right / bottom_right) ]
+        let mut tree = SplitNode::hsplit(0.5);
+        let initial = tree.all_frame_ids();
+        let left = initial[0];
+        let top_right = initial[1];
+        let bottom_right = tree
+            .split_frame(top_right, Orientation::Vertical, 0.5)
+            .unwrap();
+        assert!(tree.toggle_floating(top_right, area, 4));
+
+        // Vertical resize has no non-floating vertical ancestor -> returns empty.
+        let v_affected = tree.resize_frame_affected(top_right, Direction::Down, 0.05);
+        assert!(v_affected.is_empty());
+
+        // Horizontal resize skips the floating split and resizes the outer normal hsplit.
+        let h_affected = tree.resize_frame_affected(top_right, Direction::Left, 0.05);
+        assert_eq!(h_affected, vec![left, top_right, bottom_right]);
     }
 }

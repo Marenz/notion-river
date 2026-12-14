@@ -1189,6 +1189,465 @@ impl ResizeHighlight {
     }
 }
 
+// ── Resize window-size overlay ───────────────────────────────────────────
+
+const SIZE_BADGE_FONT_PX: f64 = 16.0;
+const SIZE_BADGE_PAD_X: f64 = 14.0;
+const SIZE_BADGE_PAD_Y: f64 = 8.0;
+const SIZE_BADGE_RADIUS: f64 = 8.0;
+const SIZE_BADGE_BORDER: f64 = 2.0;
+const SIZE_BADGE_BG_ALPHA: f64 = 0.88;
+const SIZE_BADGE_BORDER_ALPHA: f64 = 0.95;
+
+/// Format logical window dimensions for the resize overlay badge.
+pub fn format_window_size(width: i32, height: i32) -> String {
+    format!("{} × {}", width.max(0), height.max(0))
+}
+
+/// Pure rendered ARGB8888 (premultiplied) pixel buffer for a size badge.
+pub(crate) struct RenderedSizeBadge {
+    pub logical_width: i32,
+    pub logical_height: i32,
+    pub buffer_width: i32,
+    pub buffer_height: i32,
+    pub buffer_scale: i32,
+    pub bytes: Vec<u8>,
+}
+
+fn add_rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+    let deg = std::f64::consts::PI / 180.0;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -90.0 * deg, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, 90.0 * deg);
+    cr.arc(x + r, y + h - r, r, 90.0 * deg, 180.0 * deg);
+    cr.arc(x + r, y + r, r, 180.0 * deg, 270.0 * deg);
+    cr.close_path();
+}
+
+/// Render a rounded size-indicator pill (e.g. `"1280 × 720"`) into a
+/// premultiplied ARGB8888 buffer suitable for `wl_shm`.
+pub(crate) fn render_size_badge(
+    text: &str,
+    fractional_scale: f64,
+    use_viewporter: bool,
+    bg_color: u32,
+    border_color: u32,
+    text_color: u32,
+) -> Option<RenderedSizeBadge> {
+    let mut font_desc = pango::FontDescription::from_string("Noto Sans Bold");
+    font_desc.set_absolute_size(SIZE_BADGE_FONT_PX * pango::SCALE as f64);
+
+    // Measure text in logical pixels on a scratch 1×1 surface first.
+    let (text_w, text_h) = {
+        let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1).ok()?;
+        let cr = cairo::Context::new(&scratch).ok()?;
+        let layout = pangocairo::functions::create_layout(&cr);
+        layout.set_font_description(Some(&font_desc));
+        layout.set_text(text);
+        layout.set_single_paragraph_mode(true);
+        layout.pixel_size()
+    };
+
+    let logical_w = (text_w + (SIZE_BADGE_PAD_X * 2.0).round() as i32).max(1);
+    let logical_h = (text_h + (SIZE_BADGE_PAD_Y * 2.0).round() as i32).max(1);
+
+    let (buffer_width, buffer_height, buffer_scale) = if use_viewporter {
+        let scale = fractional_scale.max(1.0);
+        (
+            (logical_w as f64 * scale).round().max(1.0) as i32,
+            (logical_h as f64 * scale).round().max(1.0) as i32,
+            1,
+        )
+    } else {
+        // Without wp_viewporter, Wayland requires buffer dimensions to be an
+        // exact multiple of wl_surface.set_buffer_scale.
+        let int_scale = fractional_scale.ceil().max(1.0) as i32;
+        (logical_w * int_scale, logical_h * int_scale, int_scale)
+    };
+
+    let mut surface =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, buffer_width, buffer_height).ok()?;
+    let cairo_stride = surface.stride() as usize;
+
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        cr.scale(
+            buffer_width as f64 / logical_w as f64,
+            buffer_height as f64 / logical_h as f64,
+        );
+
+        let inset = SIZE_BADGE_BORDER / 2.0;
+        let rw = (logical_w as f64 - SIZE_BADGE_BORDER).max(1.0);
+        let rh = (logical_h as f64 - SIZE_BADGE_BORDER).max(1.0);
+        add_rounded_rect_path(&cr, inset, inset, rw, rh, SIZE_BADGE_RADIUS);
+
+        let bg_r = ((bg_color >> 16) & 0xFF) as f64 / 255.0;
+        let bg_g = ((bg_color >> 8) & 0xFF) as f64 / 255.0;
+        let bg_b = (bg_color & 0xFF) as f64 / 255.0;
+        cr.set_source_rgba(bg_r, bg_g, bg_b, SIZE_BADGE_BG_ALPHA);
+        let _ = cr.fill_preserve();
+
+        let br = ((border_color >> 16) & 0xFF) as f64 / 255.0;
+        let bg = ((border_color >> 8) & 0xFF) as f64 / 255.0;
+        let bb = (border_color & 0xFF) as f64 / 255.0;
+        cr.set_source_rgba(br, bg, bb, SIZE_BADGE_BORDER_ALPHA);
+        cr.set_line_width(SIZE_BADGE_BORDER);
+        let _ = cr.stroke();
+
+        let layout = pangocairo::functions::create_layout(&cr);
+        layout.set_font_description(Some(&font_desc));
+        layout.set_text(text);
+        layout.set_single_paragraph_mode(true);
+        let (lw, lh) = layout.pixel_size();
+        let tx = ((logical_w as f64 - lw as f64) / 2.0).max(0.0);
+        let ty = ((logical_h as f64 - lh as f64) / 2.0).max(0.0);
+
+        let tr = ((text_color >> 16) & 0xFF) as f64 / 255.0;
+        let tg = ((text_color >> 8) & 0xFF) as f64 / 255.0;
+        let tb = (text_color & 0xFF) as f64 / 255.0;
+        cr.move_to(tx, ty);
+        cr.set_source_rgba(tr, tg, tb, 1.0);
+        pangocairo::functions::show_layout(&cr, &layout);
+    }
+
+    let data = surface.data().ok()?;
+    let dst_stride = (buffer_width * 4) as usize;
+    let mut bytes = vec![0u8; dst_stride * buffer_height as usize];
+    for row in 0..buffer_height as usize {
+        let src_start = row * cairo_stride;
+        let dst_start = row * dst_stride;
+        bytes[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&data[src_start..src_start + dst_stride]);
+    }
+
+    Some(RenderedSizeBadge {
+        logical_width: logical_w,
+        logical_height: logical_h,
+        buffer_width,
+        buffer_height,
+        buffer_scale,
+        bytes,
+    })
+}
+
+/// Clamp a centered badge position inside `bounds` so small edge frames don't
+/// push the pill off-screen.
+pub(crate) fn clamp_badge_position(
+    anchor: Rect,
+    bounds: Rect,
+    badge_width: i32,
+    badge_height: i32,
+) -> (i32, i32) {
+    let raw_x = anchor.x + (anchor.width - badge_width) / 2;
+    let raw_y = anchor.y + (anchor.height - badge_height) / 2;
+    let max_x = (bounds.x + bounds.width - badge_width).max(bounds.x);
+    let max_y = (bounds.y + bounds.height - badge_height).max(bounds.y);
+    (raw_x.clamp(bounds.x, max_x), raw_y.clamp(bounds.y, max_y))
+}
+
+/// A single reusable shell surface displaying a window size pill during resize.
+struct ResizeSizeBadge {
+    surface: WlSurface,
+    shell_surface: RiverShellSurfaceV1,
+    node: RiverNodeV1,
+    viewport: Option<crate::protocol::wp_viewport::WpViewport>,
+    buffer: Option<WlBuffer>,
+    pool: Option<WlShmPool>,
+    visible: bool,
+    last_text: String,
+    last_scale_key: i32,
+    last_border_color: u32,
+    last_bg_color: u32,
+    last_text_color: u32,
+    logical_width: i32,
+    logical_height: i32,
+    last_x: i32,
+    last_y: i32,
+}
+
+impl Drop for ResizeSizeBadge {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+        self.node.destroy();
+        self.shell_surface.destroy();
+        self.surface.destroy();
+    }
+}
+
+impl std::fmt::Debug for ResizeSizeBadge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResizeSizeBadge")
+            .field("visible", &self.visible)
+            .field("last_text", &self.last_text)
+            .finish()
+    }
+}
+
+impl ResizeSizeBadge {
+    fn new(
+        compositor: &WlCompositor,
+        wm_proxy: &RiverWindowManagerV1,
+        viewporter: Option<&crate::protocol::wp_viewporter::WpViewporter>,
+        qh: &QueueHandle<AppData>,
+    ) -> Self {
+        let surface = compositor.create_surface(qh, ());
+        // Empty input region so the overlay never steals pointer focus or clicks.
+        let empty_region = compositor.create_region(qh, ());
+        surface.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+
+        let shell_surface = wm_proxy.get_shell_surface(&surface, qh, ());
+        let node = shell_surface.get_node(qh, ());
+        let viewport = viewporter.map(|vp| vp.get_viewport(&surface, qh, ()));
+        Self {
+            surface,
+            shell_surface,
+            node,
+            viewport,
+            buffer: None,
+            pool: None,
+            visible: false,
+            last_text: String::new(),
+            last_scale_key: 0,
+            last_border_color: 0,
+            last_bg_color: 0,
+            last_text_color: 0,
+            logical_width: 0,
+            logical_height: 0,
+            last_x: i32::MIN,
+            last_y: i32::MIN,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        anchor: Rect,
+        bounds: Rect,
+        text: &str,
+        fractional_scale: f64,
+        bg_color: u32,
+        border_color: u32,
+        text_color: u32,
+        shm: &WlShm,
+        qh: &QueueHandle<AppData>,
+    ) {
+        let scale_key = (fractional_scale.max(1.0) * 1000.0).round() as i32;
+        let needs_redraw = !self.visible
+            || self.buffer.is_none()
+            || self.last_text != text
+            || self.last_scale_key != scale_key
+            || self.last_border_color != border_color
+            || self.last_bg_color != bg_color
+            || self.last_text_color != text_color;
+
+        if needs_redraw {
+            let Some(rendered) = render_size_badge(
+                text,
+                fractional_scale,
+                self.viewport.is_some(),
+                bg_color,
+                border_color,
+                text_color,
+            ) else {
+                return;
+            };
+
+            if let Some(buf) = self.buffer.take() {
+                buf.destroy();
+            }
+            if let Some(pool) = self.pool.take() {
+                pool.destroy();
+            }
+
+            let size = rendered.bytes.len();
+            let fd = match create_shm_file(size) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    log::error!("Failed to create shm file for resize badge: {e}");
+                    self.visible = false;
+                    return;
+                }
+            };
+
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_fd().as_raw_fd(),
+                    0,
+                )
+            };
+            if map == libc::MAP_FAILED {
+                log::error!("mmap failed for resize badge");
+                self.visible = false;
+                return;
+            }
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(rendered.bytes.as_ptr(), map as *mut u8, size);
+                libc::munmap(map, size);
+            }
+
+            let stride = rendered.buffer_width * 4;
+            let Ok(pool_size) = i32::try_from(size) else {
+                log::error!("Resize badge shm buffer too large: {size}");
+                self.visible = false;
+                return;
+            };
+            let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                rendered.buffer_width,
+                rendered.buffer_height,
+                stride,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            );
+
+            if let Some(ref vp) = self.viewport {
+                self.surface.set_buffer_scale(1);
+                vp.set_destination(rendered.logical_width, rendered.logical_height);
+            } else {
+                self.surface.set_buffer_scale(rendered.buffer_scale);
+            }
+
+            self.surface.attach(Some(&buffer), 0, 0);
+            self.surface
+                .damage_buffer(0, 0, rendered.buffer_width, rendered.buffer_height);
+
+            self.buffer = Some(buffer);
+            self.pool = Some(pool);
+            self.last_text = text.to_string();
+            self.last_scale_key = scale_key;
+            self.last_border_color = border_color;
+            self.last_bg_color = bg_color;
+            self.last_text_color = text_color;
+            self.logical_width = rendered.logical_width;
+            self.logical_height = rendered.logical_height;
+        }
+
+        let (px, py) = clamp_badge_position(anchor, bounds, self.logical_width, self.logical_height);
+        let moved = !self.visible || px != self.last_x || py != self.last_y;
+        self.node.place_top();
+        if moved {
+            self.node.set_position(px, py);
+            self.last_x = px;
+            self.last_y = py;
+        }
+        if needs_redraw || moved {
+            self.shell_surface.sync_next_commit();
+            self.surface.commit();
+        }
+        self.visible = true;
+    }
+
+    fn hide(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.surface.attach(None, 0, 0);
+        self.shell_surface.sync_next_commit();
+        self.surface.commit();
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
+        self.last_x = i32::MIN;
+        self.last_y = i32::MIN;
+        self.visible = false;
+    }
+}
+
+/// A frame whose window dimensions should be displayed during resize.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResizeSizeTarget {
+    pub frame_id: FrameId,
+    /// Area to center the pill over (window content area for occupied frames,
+    /// full frame rect for empty frames).
+    pub anchor: Rect,
+    /// Output usable rect to clamp the pill inside.
+    pub bounds: Rect,
+    /// Window dimensions in logical pixels.
+    pub width: i32,
+    pub height: i32,
+    /// Pill border accent color (ARGB8888).
+    pub accent_color: u32,
+    /// Output fractional scale for crisp rendering.
+    pub fractional_scale: f64,
+}
+
+/// Maximum number of idle badge surfaces kept pooled after resize ends.
+const MAX_POOLED_SIZE_BADGES: usize = 4;
+
+/// Manages a pool of reusable size-indicator overlays shown during resize.
+#[derive(Debug, Default)]
+pub struct ResizeSizeManager {
+    badges: Vec<ResizeSizeBadge>,
+}
+
+impl ResizeSizeManager {
+    /// Display one size pill per target and hide any unused pooled pills.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_targets(
+        &mut self,
+        targets: &[ResizeSizeTarget],
+        colors: &Colors,
+        compositor: &WlCompositor,
+        wm_proxy: &RiverWindowManagerV1,
+        shm: &WlShm,
+        viewporter: Option<&crate::protocol::wp_viewporter::WpViewporter>,
+        qh: &QueueHandle<AppData>,
+    ) {
+        while self.badges.len() < targets.len() {
+            self.badges
+                .push(ResizeSizeBadge::new(compositor, wm_proxy, viewporter, qh));
+        }
+
+        for (badge, target) in self.badges.iter_mut().zip(targets.iter()) {
+            let text = format_window_size(target.width, target.height);
+            badge.show(
+                target.anchor,
+                target.bounds,
+                &text,
+                target.fractional_scale,
+                colors.tab_inactive,
+                target.accent_color,
+                colors.tab_text_active,
+                shm,
+                qh,
+            );
+        }
+
+        for badge in &mut self.badges[targets.len()..] {
+            badge.hide();
+        }
+    }
+
+    pub fn hide_all(&mut self) {
+        for badge in &mut self.badges {
+            badge.hide();
+        }
+        if self.badges.len() > MAX_POOLED_SIZE_BADGES {
+            self.badges.truncate(MAX_POOLED_SIZE_BADGES);
+        }
+    }
+}
+
 fn in_rounded_corner(dx: usize, dy: usize, radius: usize) -> bool {
     let rx = radius as f64 - dx as f64 - 0.5;
     let ry = radius as f64 - dy as f64 - 0.5;
@@ -1207,4 +1666,74 @@ fn create_shm_file(size: usize) -> std::io::Result<std::os::fd::OwnedFd> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_window_size_uses_multiplication_sign_and_clamps_negatives() {
+        assert_eq!(format_window_size(1280, 720), "1280 × 720");
+        assert_eq!(format_window_size(-5, 0), "0 × 0");
+    }
+
+    #[test]
+    fn render_size_badge_respects_wayland_buffer_scale_and_paints_pill() {
+        let bg = 0xff1e1b26;
+        let border = 0xffcba6f7;
+        let text = 0xfff5f0ff;
+
+        // 1x without viewporter
+        let b1 = render_size_badge("1280 × 720", 1.0, false, bg, border, text)
+            .expect("badge should render at 1x");
+        assert_eq!(b1.buffer_scale, 1);
+        assert_eq!(b1.buffer_width, b1.logical_width);
+        assert_eq!(b1.buffer_height, b1.logical_height);
+        assert_eq!(b1.bytes.len(), (b1.buffer_width * b1.buffer_height * 4) as usize);
+
+        // Rounded corner pixel at (0, 0) must stay transparent (alpha == 0).
+        assert_eq!(b1.bytes[3], 0, "top-left corner outside rounded rect should be transparent");
+
+        // Center region must contain non-transparent pixels (pill fill + text).
+        let cx = (b1.buffer_width / 2) as usize;
+        let cy = (b1.buffer_height / 2) as usize;
+        let center_alpha = b1.bytes[(cy * b1.buffer_width as usize + cx) * 4 + 3];
+        assert!(center_alpha > 200, "center of pill should be opaque/dense, got alpha={center_alpha}");
+
+        // 1.5x without viewporter must round up to integer scale 2 with exact
+        // multiples of buffer_scale so Wayland never raises invalid_size.
+        let b15_no_vp = render_size_badge("1280 × 720", 1.5, false, bg, border, text)
+            .expect("badge should render at 1.5x without viewporter");
+        assert_eq!(b15_no_vp.buffer_scale, 2);
+        assert_eq!(b15_no_vp.buffer_width % 2, 0);
+        assert_eq!(b15_no_vp.buffer_height % 2, 0);
+        assert_eq!(b15_no_vp.buffer_width, b15_no_vp.logical_width * 2);
+        assert_eq!(b15_no_vp.buffer_height, b15_no_vp.logical_height * 2);
+
+        // 1.5x with viewporter renders at exact fractional pixel dimensions with scale 1.
+        let b15_vp = render_size_badge("1280 × 720", 1.5, true, bg, border, text)
+            .expect("badge should render at 1.5x with viewporter");
+        assert_eq!(b15_vp.buffer_scale, 1);
+        assert_eq!(
+            b15_vp.buffer_width,
+            (b15_vp.logical_width as f64 * 1.5).round() as i32
+        );
+    }
+
+    #[test]
+    fn clamp_badge_position_keeps_pill_inside_output_bounds() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        // Normal centered case
+        let (x, y) = clamp_badge_position(Rect::new(400, 300, 400, 200), bounds, 120, 40);
+        assert_eq!((x, y), (540, 380));
+
+        // Tiny frame flush with top-left edge: pill must not go negative
+        let (x, y) = clamp_badge_position(Rect::new(0, 0, 40, 20), bounds, 120, 40);
+        assert_eq!((x, y), (0, 0));
+
+        // Tiny frame flush with bottom-right edge: pill must stay within bounds
+        let (x, y) = clamp_badge_position(Rect::new(1890, 1060, 30, 20), bounds, 120, 40);
+        assert_eq!((x, y), (1800, 1040));
+    }
 }

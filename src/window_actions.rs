@@ -397,11 +397,13 @@ impl WindowManager {
 
             Action::EnterResizeMode => {
                 self.mode = InputMode::Resize;
+                self.resize_mode_frames.clear();
                 log::info!("Entering resize mode");
             }
 
             Action::ExitResizeMode => {
                 self.mode = InputMode::Normal;
+                self.resize_mode_frames.clear();
                 log::info!("Exiting resize mode");
             }
 
@@ -409,7 +411,15 @@ impl WindowManager {
                 let delta = 0.05; // 5% per resize step
                 let ws = &mut self.workspaces.workspaces[self.workspaces.focused_workspace.0];
                 let frame_id = ws.focused_frame;
-                ws.root.resize_frame(frame_id, dir, delta);
+                if !self.resize_mode_frames.contains(&frame_id) {
+                    self.resize_mode_frames.clear();
+                }
+                let affected = ws.root.resize_frame_affected(frame_id, dir, delta);
+                for fid in affected {
+                    if !self.resize_mode_frames.contains(&fid) {
+                        self.resize_mode_frames.push(fid);
+                    }
+                }
             }
 
             Action::MoveWorkspaceToOutput(output) => {

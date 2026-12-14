@@ -6,10 +6,30 @@ use wayland_client::{Proxy, QueueHandle};
 use std::collections::HashSet;
 
 use crate::decorations::TAB_BAR_HEIGHT;
-use crate::layout::FrameId;
+use crate::layout::{FrameId, Rect};
 use crate::protocol::river_window_manager_v1::RiverWindowManagerV1;
 use crate::protocol::river_window_v1::Edges;
 use crate::wm::{AppData, WindowManager};
+
+/// Border and resize-overlay accent color used in keyboard resize mode.
+pub(crate) const RESIZE_MODE_BORDER_HEX: &str = "#ff9e64";
+
+/// Logical client dimensions proposed to a tiled window inside `rect`.
+pub(crate) fn tiled_window_dimensions(
+    rect: Rect,
+    border: i32,
+    fixed: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if let Some((fw, fh)) = fixed {
+        (fw, fh)
+    } else {
+        let bw = border * 2;
+        (
+            (rect.width - bw).max(0),
+            (rect.height - bw - TAB_BAR_HEIGHT).max(0),
+        )
+    }
+}
 
 impl WindowManager {
     pub(crate) fn apply_window_management(&mut self, _wm_proxy: &RiverWindowManagerV1) {
@@ -30,8 +50,6 @@ impl WindowManager {
                 if let Some(frame) = ws.root.find_frame(*frame_id) {
                     if let Some(active_win) = frame.active_window() {
                         let wid = active_win.window_id;
-                        let bw = border as i32 * 2;
-                        let tab_h = TAB_BAR_HEIGHT;
                         // Check for fixed dimensions from app bindings
                         let frame_idx = ws
                             .root
@@ -45,11 +63,7 @@ impl WindowManager {
                                 fi,
                             )
                         });
-                        let (pw, ph) = if let Some((fw, fh)) = fixed {
-                            (fw, fh)
-                        } else {
-                            (rect.width - bw, rect.height - bw - tab_h)
-                        };
+                        let (pw, ph) = tiled_window_dimensions(*rect, border as i32, fixed);
                         // Only propose dimensions when they actually changed —
                         // avoids triggering client-side resize popups on every
                         // render cycle (e.g. contour's size_indicator_on_resize).
@@ -247,7 +261,7 @@ impl WindowManager {
             let frame_layouts = ws.root.calculate_layout(area, gap);
 
             // Resize mode indicator color (bright orange)
-            let resize_color = parse_hex_color("#ff9e64");
+            let resize_color = parse_hex_color(RESIZE_MODE_BORDER_HEX);
             let in_resize_mode = self.mode == crate::wm::InputMode::Resize;
 
             for (frame_id, rect) in &frame_layouts {

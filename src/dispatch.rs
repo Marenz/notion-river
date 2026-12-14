@@ -1126,71 +1126,87 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                         })
                     } else if !win.floating {
                         // Resize only works on tiled windows (split boundary adjustment)
-                        let frame_id = state
+                        let loc = state
                             .wm
                             .workspaces
                             .workspaces
                             .iter()
-                            .find_map(|ws| ws.root.find_frame_with_window(win.id));
-                        if let Some(op) = frame_id
-                            .and_then(|fid| state.wm.begin_floating_resize(fid, ptr_x, ptr_y))
-                        {
+                            .find_map(|ws| ws.root.find_frame_with_window(win.id).map(|fid| (ws.id, fid)));
+                        let (ws_id, frame_id) = match loc {
+                            Some((ws_id, fid)) => (ws_id, Some(fid)),
+                            None => (state.wm.workspaces.focused_workspace, None),
+                        };
+                        if let Some(op) = frame_id.and_then(|fid| {
+                            state.wm.begin_floating_resize(ws_id, fid, ptr_x, ptr_y)
+                        }) {
                             Some(op)
                         } else {
                             let (rh, rv) = frame_id
-                                .map(|fid| state.wm.detect_resize_axes(fid, ptr_x, ptr_y))
+                                .map(|fid| state.wm.detect_resize_axes(ws_id, fid, ptr_x, ptr_y))
                                 .unwrap_or((true, true));
-                        // Find the specific split boundaries closest to the pointer per axis
-                        let gap = state.wm.config.general.gap as i32;
-                        let (h_boundary_path, v_boundary_path) = {
-                            let ws = state.wm.workspaces.focused_workspace();
-                            ws.active_output
-                                .and_then(|oid| state.wm.workspaces.output(oid))
-                                .map(|o| {
-                                    let area = o.usable_rect();
-                                    let h_path = if rh {
-                                        ws.root
-                                            .find_closest_boundary_path_for_axis(
-                                                area, ptr_x, ptr_y, gap,
-                                                crate::layout::Orientation::Horizontal,
-                                            )
-                                            .map(|(p, _)| p)
-                                    } else {
-                                        None
-                                    };
-                                    let v_path = if rv {
-                                        ws.root
-                                            .find_closest_boundary_path_for_axis(
-                                                area, ptr_x, ptr_y, gap,
-                                                crate::layout::Orientation::Vertical,
-                                            )
-                                            .map(|(p, _)| p)
-                                    } else {
-                                        None
-                                    };
-                                    (h_path, v_path)
-                                })
-                                .unwrap_or((None, None))
-                        };
-                        log::info!(
-                            "Pointer resize start on window {} (h={}, v={}, h_path={:?}, v_path={:?})",
-                            win.id, rh, rv, h_boundary_path, v_boundary_path
-                        );
-                        let edges = crate::protocol::river_window_v1::Edges::Right
-                            | crate::protocol::river_window_v1::Edges::Bottom;
-                        win.proxy.inform_resize_start();
-                        Some(SeatOp::Resize {
-                            window_id: win.id,
-                            start_x: sx,
-                            start_y: sy,
-                            start_width: win.width,
-                            start_height: win.height,
-                            edges,
-                            resize_h: rh,
-                            resize_v: rv,
-                            h_boundary_path,
-                            v_boundary_path,
-                        })
+                            // Find the specific split boundaries closest to the pointer per axis
+                            let gap = state.wm.config.general.gap as i32;
+                            let (h_boundary_path, v_boundary_path) = {
+                                state
+                                    .wm
+                                    .workspaces
+                                    .workspaces
+                                    .get(ws_id.0)
+                                    .and_then(|ws| {
+                                        let o = ws
+                                            .active_output
+                                            .and_then(|oid| state.wm.workspaces.output(oid))?;
+                                        let area = o.usable_rect();
+                                        let h_path = if rh {
+                                            ws.root
+                                                .find_closest_boundary_path_for_axis(
+                                                    area,
+                                                    ptr_x,
+                                                    ptr_y,
+                                                    gap,
+                                                    crate::layout::Orientation::Horizontal,
+                                                )
+                                                .map(|(p, _)| p)
+                                        } else {
+                                            None
+                                        };
+                                        let v_path = if rv {
+                                            ws.root
+                                                .find_closest_boundary_path_for_axis(
+                                                    area,
+                                                    ptr_x,
+                                                    ptr_y,
+                                                    gap,
+                                                    crate::layout::Orientation::Vertical,
+                                                )
+                                                .map(|(p, _)| p)
+                                        } else {
+                                            None
+                                        };
+                                        Some((h_path, v_path))
+                                    })
+                                    .unwrap_or((None, None))
+                            };
+                            log::info!(
+                                "Pointer resize start on window {} (h={}, v={}, h_path={:?}, v_path={:?})",
+                                win.id, rh, rv, h_boundary_path, v_boundary_path
+                            );
+                            let edges = crate::protocol::river_window_v1::Edges::Right
+                                | crate::protocol::river_window_v1::Edges::Bottom;
+                            win.proxy.inform_resize_start();
+                            Some(SeatOp::Resize {
+                                workspace_id: ws_id,
+                                window_id: win.id,
+                                start_x: sx,
+                                start_y: sy,
+                                start_width: win.width,
+                                start_height: win.height,
+                                edges,
+                                resize_h: rh,
+                                resize_v: rv,
+                                h_boundary_path,
+                                v_boundary_path,
+                            })
                         }
                     } else {
                         None // No resize for floating windows (for now)
@@ -1210,27 +1226,37 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                                 && ptr_y >= rect.y
                                 && ptr_y < rect.y + rect.height
                             {
-                                Some(fid)
+                                Some((ws.id, fid))
                             } else {
                                 None
                             }
                         })
                     });
-                    frame_at_pointer.map(|frame_id| {
-                        if let Some(op) = state.wm.begin_floating_resize(frame_id, ptr_x, ptr_y) {
+                    frame_at_pointer.map(|(ws_id, frame_id)| {
+                        if let Some(op) =
+                            state.wm.begin_floating_resize(ws_id, frame_id, ptr_x, ptr_y)
+                        {
                             return op;
                         }
-                        let (rh, rv) = state.wm.detect_resize_axes(frame_id, ptr_x, ptr_y);
+                        let (rh, rv) = state.wm.detect_resize_axes(ws_id, frame_id, ptr_x, ptr_y);
                         let (h_boundary_path, v_boundary_path) = {
-                            let ws = state.wm.workspaces.focused_workspace();
-                            ws.active_output
-                                .and_then(|oid| state.wm.workspaces.output(oid))
-                                .map(|o| {
+                            state
+                                .wm
+                                .workspaces
+                                .workspaces
+                                .get(ws_id.0)
+                                .and_then(|ws| {
+                                    let o = ws
+                                        .active_output
+                                        .and_then(|oid| state.wm.workspaces.output(oid))?;
                                     let area = o.usable_rect();
                                     let h_path = if rh {
                                         ws.root
                                             .find_closest_boundary_path_for_axis(
-                                                area, ptr_x, ptr_y, gap,
+                                                area,
+                                                ptr_x,
+                                                ptr_y,
+                                                gap,
                                                 crate::layout::Orientation::Horizontal,
                                             )
                                             .map(|(p, _)| p)
@@ -1240,14 +1266,17 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                                     let v_path = if rv {
                                         ws.root
                                             .find_closest_boundary_path_for_axis(
-                                                area, ptr_x, ptr_y, gap,
+                                                area,
+                                                ptr_x,
+                                                ptr_y,
+                                                gap,
                                                 crate::layout::Orientation::Vertical,
                                             )
                                             .map(|(p, _)| p)
                                     } else {
                                         None
                                     };
-                                    (h_path, v_path)
+                                    Some((h_path, v_path))
                                 })
                                 .unwrap_or((None, None))
                         };
@@ -1256,6 +1285,7 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                             frame_id, rh, rv, h_boundary_path, v_boundary_path
                         );
                         SeatOp::ResizeEmpty {
+                            workspace_id: ws_id,
                             frame_id,
                             resize_h: rh,
                             resize_v: rv,
@@ -1843,6 +1873,7 @@ wayland_client::delegate_noop!(AppData: ignore WlCompositor);
 wayland_client::delegate_noop!(AppData: ignore WlShm);
 wayland_client::delegate_noop!(AppData: ignore WlShmPool);
 wayland_client::delegate_noop!(AppData: ignore WlSurface);
+wayland_client::delegate_noop!(AppData: ignore wayland_client::protocol::wl_region::WlRegion);
 wayland_client::delegate_noop!(AppData: ignore crate::protocol::wp_viewporter::WpViewporter);
 wayland_client::delegate_noop!(AppData: ignore crate::protocol::wp_viewport::WpViewport);
 wayland_client::delegate_noop!(AppData: ignore WlBuffer);

@@ -10,7 +10,7 @@ use crate::bindings::{get_profile_bindings, parse_all_bindings, Binding};
 use crate::config::Config;
 use crate::decorations::{DecorationManager, EmptyFrameManager};
 use crate::layout::{FloatRect, FrameId, Rect, WindowRef};
-use crate::workspace::{OutputId, WorkspaceManager};
+use crate::workspace::{OutputId, WorkspaceId, WorkspaceManager};
 
 use crate::protocol::{
     river_node_v1::RiverNodeV1,
@@ -146,6 +146,10 @@ pub struct WindowManager {
     pub drag_preview: crate::decorations::DragPreview,
     pub resize_highlight_h: crate::decorations::ResizeHighlight,
     pub resize_highlight_v: crate::decorations::ResizeHighlight,
+    /// Window size badges displayed while resizing frames.
+    pub resize_size_overlays: crate::decorations::ResizeSizeManager,
+    /// Frames whose split was resized during the current keyboard resize mode.
+    pub resize_mode_frames: Vec<FrameId>,
     /// Per-output-config workspace assignment memory.
 
     /// Control socket state for window/workspace switching.
@@ -270,6 +274,7 @@ pub enum SeatOp {
     },
     #[allow(dead_code)]
     Resize {
+        workspace_id: WorkspaceId,
         window_id: u64,
         #[allow(dead_code)]
         start_x: i32,
@@ -292,6 +297,7 @@ pub enum SeatOp {
     /// Resize split boundary from an empty frame area.
     #[allow(dead_code)]
     ResizeEmpty {
+        workspace_id: WorkspaceId,
         frame_id: FrameId,
         resize_h: bool,
         resize_v: bool,
@@ -302,7 +308,11 @@ pub enum SeatOp {
     },
     /// Resize one half of a floating split by dragging its edges.
     ResizeFloat {
-        /// Path (from the focused workspace root) to the floating split.
+        /// Workspace owning the floating split.
+        workspace_id: WorkspaceId,
+        /// Frame the resize drag started on.
+        frame_id: FrameId,
+        /// Path (from the owning workspace root) to the floating split.
         split_path: Vec<bool>,
         /// Which half is being resized.
         first_half: bool,
@@ -365,6 +375,8 @@ impl WindowManager {
             drag_preview: crate::decorations::DragPreview::default(),
             resize_highlight_h: crate::decorations::ResizeHighlight::default(),
             resize_highlight_v: crate::decorations::ResizeHighlight::default(),
+            resize_size_overlays: crate::decorations::ResizeSizeManager::default(),
+            resize_mode_frames: Vec::new(),
             control: None,
             focused_floating: None,
             hover_surface_id: None,
@@ -688,10 +700,11 @@ impl WindowManager {
         self.handle_seat_ops();
         self.apply_layout_positions(proxy, shm, compositor, viewporter, qh);
 
-        // Show/hide drag preview overlay
+        // Show/hide drag preview and resize overlays
         if let (Some(shm), Some(compositor)) = (shm, compositor) {
             self.update_drag_preview(proxy, shm, compositor, qh);
             self.update_resize_highlight(proxy, shm, compositor, qh);
+            self.update_resize_size_overlays(proxy, shm, compositor, viewporter, qh);
         }
 
         let render_elapsed = render_t0.elapsed();
@@ -758,22 +771,28 @@ impl WindowManager {
     ) {
         // Find active resize op's boundary paths (both axes)
         #[allow(clippy::type_complexity)]
-        let active_paths: Option<(Option<Vec<bool>>, Option<Vec<bool>>)> =
+        let active_paths: Option<(WorkspaceId, Option<Vec<bool>>, Option<Vec<bool>>)> =
             self.seats.values().find_map(|s| {
                 if s.op_release {
                     return None;
                 }
                 match &s.op {
                     SeatOp::Resize {
+                        workspace_id,
                         h_boundary_path,
                         v_boundary_path,
                         ..
                     }
                     | SeatOp::ResizeEmpty {
+                        workspace_id,
                         h_boundary_path,
                         v_boundary_path,
                         ..
-                    } => Some((h_boundary_path.clone(), v_boundary_path.clone())),
+                    } => Some((
+                        *workspace_id,
+                        h_boundary_path.clone(),
+                        v_boundary_path.clone(),
+                    )),
                     _ => None,
                 }
             });
@@ -781,9 +800,10 @@ impl WindowManager {
         let mut showed_h = false;
         let mut showed_v = false;
 
-        if let Some((h_path, v_path)) = active_paths {
+        if let Some((ws_id, h_path, v_path)) = active_paths
+            && let Some(ws) = self.workspaces.workspaces.get(ws_id.0)
+        {
             let gap = self.config.general.gap as i32;
-            let ws = &self.workspaces.workspaces[self.workspaces.focused_workspace.0];
             if let Some(area) = ws
                 .active_output
                 .and_then(|oid| self.workspaces.output(oid))
@@ -820,6 +840,190 @@ impl WindowManager {
         }
         if !showed_v {
             self.resize_highlight_v.hide();
+        }
+    }
+
+    /// Collect all frames whose live window dimensions should be displayed
+    /// during the current pointer or keyboard resize.
+    pub(crate) fn collect_resize_size_targets(&self) -> Vec<crate::decorations::ResizeSizeTarget> {
+        let gap = self.config.general.gap as i32;
+        let border = self.config.general.border_width as i32;
+
+        let pointer_target: Option<(WorkspaceId, Vec<FrameId>)> =
+            self.seats.values().find_map(|s| {
+                if s.op_release {
+                    return None;
+                }
+                match &s.op {
+                    SeatOp::Resize {
+                        workspace_id,
+                        window_id,
+                        h_boundary_path,
+                        v_boundary_path,
+                        ..
+                    } => {
+                        let ws = self.workspaces.workspaces.get(workspace_id.0)?;
+                        let mut ids = Vec::new();
+                        if let Some(hp) = h_boundary_path {
+                            ids.extend(ws.root.frame_ids_at_path(hp));
+                        }
+                        if let Some(vp) = v_boundary_path {
+                            ids.extend(ws.root.frame_ids_at_path(vp));
+                        }
+                        if ids.is_empty()
+                            && let Some(fid) = ws.root.find_frame_with_window(*window_id)
+                        {
+                            ids.push(fid);
+                        }
+                        Some((*workspace_id, ids))
+                    }
+                    SeatOp::ResizeEmpty {
+                        workspace_id,
+                        frame_id,
+                        h_boundary_path,
+                        v_boundary_path,
+                        ..
+                    } => {
+                        let ws = self.workspaces.workspaces.get(workspace_id.0)?;
+                        let mut ids = Vec::new();
+                        if let Some(hp) = h_boundary_path {
+                            ids.extend(ws.root.frame_ids_at_path(hp));
+                        }
+                        if let Some(vp) = v_boundary_path {
+                            ids.extend(ws.root.frame_ids_at_path(vp));
+                        }
+                        if ids.is_empty() {
+                            ids.push(*frame_id);
+                        }
+                        Some((*workspace_id, ids))
+                    }
+                    SeatOp::ResizeFloat {
+                        workspace_id,
+                        frame_id,
+                        split_path,
+                        first_half,
+                        ..
+                    } => {
+                        let ws = self.workspaces.workspaces.get(workspace_id.0)?;
+                        let mut ids = ws.root.frame_ids_in_half(split_path, *first_half);
+                        if ids.is_empty() {
+                            ids.push(*frame_id);
+                        }
+                        Some((*workspace_id, ids))
+                    }
+                    _ => None,
+                }
+            });
+
+        let (ws_id, frame_ids, accent_color) = if let Some((ws_id, ids)) = pointer_target {
+            let accent = crate::config::hex_to_argb(&self.config.appearance.active_border);
+            (ws_id, ids, accent)
+        } else if self.mode == InputMode::Resize {
+            let ws_id = self.workspaces.focused_workspace;
+            let Some(ws) = self.workspaces.workspaces.get(ws_id.0) else {
+                return Vec::new();
+            };
+            let mut ids = vec![ws.focused_frame];
+            // Only show previously resized split siblings while focus remains
+            // inside that split; focusing another frame resets the visible set.
+            if self.resize_mode_frames.contains(&ws.focused_frame) {
+                ids.extend(self.resize_mode_frames.iter().copied());
+            }
+            let accent = crate::config::hex_to_argb(crate::rendering::RESIZE_MODE_BORDER_HEX);
+            (ws_id, ids, accent)
+        } else {
+            return Vec::new();
+        };
+
+        let Some(ws) = self.workspaces.workspaces.get(ws_id.0) else {
+            return Vec::new();
+        };
+        let Some(output) = ws.active_output.and_then(|oid| self.workspaces.output(oid)) else {
+            return Vec::new();
+        };
+        let area = output.usable_rect();
+        let fractional_scale = output.fractional_scale();
+
+        let target_set: std::collections::HashSet<FrameId> = frame_ids.into_iter().collect();
+        if target_set.is_empty() {
+            return Vec::new();
+        }
+
+        let layouts = ws.root.calculate_layout(area, gap);
+        let all_ids = ws.root.all_frame_ids();
+        let mut targets = Vec::new();
+
+        for (frame_id, rect) in layouts {
+            if !target_set.contains(&frame_id) {
+                continue;
+            }
+            let active_win = ws
+                .root
+                .find_frame(frame_id)
+                .and_then(|f| f.active_window());
+            // Don't draw a tiled-size badge on top of a fullscreen window.
+            if let Some(w) = active_win
+                && self
+                    .windows
+                    .iter()
+                    .any(|mw| mw.id == w.window_id && mw.fullscreen)
+            {
+                continue;
+            }
+            let fixed = active_win.and_then(|w| {
+                let fi = all_ids.iter().position(|id| *id == frame_id)?;
+                self.app_bindings
+                    .fixed_dimensions_for(&w.app_id, &ws.name, fi)
+            });
+            let (width, height) =
+                crate::rendering::tiled_window_dimensions(rect, border, fixed);
+
+            let anchor = if active_win.is_some() {
+                Rect::new(
+                    rect.x + border,
+                    rect.y + border + crate::decorations::TAB_BAR_HEIGHT,
+                    (rect.width - border * 2).max(1),
+                    (rect.height - border * 2 - crate::decorations::TAB_BAR_HEIGHT).max(1),
+                )
+            } else {
+                rect
+            };
+
+            targets.push(crate::decorations::ResizeSizeTarget {
+                frame_id,
+                anchor,
+                bounds: area,
+                width,
+                height,
+                accent_color,
+                fractional_scale,
+            });
+        }
+
+        targets
+    }
+
+    fn update_resize_size_overlays(
+        &mut self,
+        wm_proxy: &RiverWindowManagerV1,
+        shm: &WlShm,
+        compositor: &WlCompositor,
+        viewporter: Option<&crate::protocol::wp_viewporter::WpViewporter>,
+        qh: &QueueHandle<AppData>,
+    ) {
+        let targets = self.collect_resize_size_targets();
+        if targets.is_empty() {
+            self.resize_size_overlays.hide_all();
+        } else {
+            self.resize_size_overlays.show_targets(
+                &targets,
+                &self.colors,
+                compositor,
+                wm_proxy,
+                shm,
+                viewporter,
+                qh,
+            );
         }
     }
 
@@ -1554,7 +1758,42 @@ pub(crate) fn should_reveal_bound_workspace(
 
 #[cfg(test)]
 mod tests {
-    use super::should_reveal_bound_workspace;
+    use super::*;
+    use crate::decorations::TAB_BAR_HEIGHT;
+    use crate::layout::{Direction, Orientation, SplitNode};
+    use crate::workspace::{Output, OutputId, WorkspaceManager};
+
+    fn make_test_wm(root: SplitNode) -> WindowManager {
+        let mut wm = WindowManager::new(Config::default());
+        wm.config.general.gap = 4;
+        wm.config.general.border_width = 2;
+        wm.workspaces = WorkspaceManager::new(&wm.config.workspaces, 0.5);
+        wm.workspaces.outputs.clear();
+        let mut out = Output::new(OutputId(1));
+        out.width = 1920;
+        out.height = 1080;
+        out.scale = 2;
+        wm.workspaces.outputs.push(out);
+        let ws = &mut wm.workspaces.workspaces[0];
+        ws.active_output = Some(OutputId(1));
+        ws.focused_frame = root.first_frame_id();
+        ws.root = root;
+        wm.workspaces.focused_workspace = ws.id;
+        wm.app_bindings.bindings.clear();
+        wm
+    }
+
+    fn insert_inert_seat(wm: &mut WindowManager, op: SeatOp, op_release: bool) {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+        let proxy = RiverSeatV1::inert(backend);
+        let id = proxy.id();
+        let mut seat = Seat::new(proxy);
+        seat.op = op;
+        seat.op_release = op_release;
+        wm.seats.insert(id, seat);
+    }
 
     #[test]
     fn reveal_bound_only_when_hidden_and_not_restored() {
@@ -1567,5 +1806,190 @@ mod tests {
         // Default placement (not from a binding): never reveal.
         assert!(!should_reveal_bound_workspace(false, false, false));
         assert!(!should_reveal_bound_workspace(false, false, true));
+    }
+
+    #[test]
+    fn resize_size_targets_empty_when_not_resizing() {
+        let wm = make_test_wm(SplitNode::hsplit(0.5));
+        assert!(wm.collect_resize_size_targets().is_empty());
+    }
+
+    #[test]
+    fn resize_size_targets_pointer_split_shows_both_affected_frames_only() {
+        // [ left | (top_right / bottom_right) ]
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        let left = ids[0];
+        let top_right = ids[1];
+        let bottom_right = tree
+            .split_frame(top_right, Orientation::Vertical, 0.5)
+            .unwrap();
+
+        // Put a window in top_right so we also verify occupied vs empty anchor rects.
+        tree.find_frame_mut(top_right)
+            .unwrap()
+            .add_window(WindowRef {
+                window_id: 42,
+                app_id: "foot".into(),
+                title: "term".into(),
+            });
+
+        let mut wm = make_test_wm(tree);
+        // Dragging only the vertical split on the right half (path = [false])
+        insert_inert_seat(
+            &mut wm,
+            SeatOp::Resize {
+                workspace_id: WorkspaceId(0),
+                window_id: 42,
+                start_x: 0,
+                start_y: 0,
+                start_width: 0,
+                start_height: 0,
+                edges: Edges::Right | Edges::Bottom,
+                resize_h: false,
+                resize_v: true,
+                h_boundary_path: None,
+                v_boundary_path: Some(vec![false]),
+            },
+            false,
+        );
+
+        let targets = wm.collect_resize_size_targets();
+        let target_ids: Vec<FrameId> = targets.iter().map(|t| t.frame_id).collect();
+        assert_eq!(target_ids, vec![top_right, bottom_right]);
+        assert!(!target_ids.contains(&left));
+
+        // 1920 wide with gap=4, ratio=0.5 => left=958, right=958.
+        // Right split vertically (1080 tall, gap=4, ratio=0.5) => top=538, bottom=538.
+        // Client size = frame - 2*border(4) horizontally, frame - 2*border(4) - TAB_BAR_HEIGHT(24) vertically.
+        assert_eq!((targets[0].width, targets[0].height), (958 - 4, 538 - 4 - TAB_BAR_HEIGHT));
+        assert_eq!((targets[1].width, targets[1].height), (958 - 4, 538 - 4 - TAB_BAR_HEIGHT));
+        // Occupied top_right anchors below its tab bar; empty bottom_right anchors to full frame rect.
+        assert_eq!(targets[0].anchor.y, 2 + TAB_BAR_HEIGHT);
+        assert_eq!(targets[1].anchor.y, 538 + 4);
+        assert_eq!(targets[0].fractional_scale, 2.0);
+
+        // Once pointer is released, overlays must disappear immediately.
+        for seat in wm.seats.values_mut() {
+            seat.op_release = true;
+        }
+        assert!(wm.collect_resize_size_targets().is_empty());
+    }
+
+    #[test]
+    fn resize_size_targets_floating_split_shows_only_dragged_half() {
+        let area = Rect::new(0, 0, 1920, 1080);
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        let left = ids[0];
+        let right = ids[1];
+        assert!(tree.toggle_floating(left, area, 4));
+
+        let mut wm = make_test_wm(tree);
+        insert_inert_seat(
+            &mut wm,
+            SeatOp::ResizeFloat {
+                workspace_id: WorkspaceId(0),
+                frame_id: left,
+                split_path: vec![],
+                first_half: true,
+                grab_left: false,
+                grab_right: true,
+                grab_top: false,
+                grab_bottom: true,
+                start_rect: FloatRect::full(),
+                start_area: area,
+            },
+            false,
+        );
+
+        let targets = wm.collect_resize_size_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].frame_id, left);
+        assert_ne!(targets[0].frame_id, right);
+    }
+
+    #[test]
+    fn resize_size_targets_pointer_uses_dragged_workspace_not_focused_workspace() {
+        let mut wm = make_test_wm(SplitNode::hsplit(0.5));
+        let mut out2 = Output::new(OutputId(2));
+        out2.x = 1920;
+        out2.width = 2560;
+        out2.height = 1440;
+        out2.scale = 1;
+        wm.workspaces.outputs.push(out2);
+
+        let ws2_tree = SplitNode::hsplit(0.5);
+        let ws2_ids = ws2_tree.all_frame_ids();
+        let ws2 = &mut wm.workspaces.workspaces[1];
+        ws2.active_output = Some(OutputId(2));
+        ws2.focused_frame = ws2_ids[0];
+        ws2.root = ws2_tree;
+
+        // Focused workspace stays WorkspaceId(0), but pointer resize is on WorkspaceId(1).
+        wm.workspaces.focused_workspace = WorkspaceId(0);
+        insert_inert_seat(
+            &mut wm,
+            SeatOp::ResizeEmpty {
+                workspace_id: WorkspaceId(1),
+                frame_id: ws2_ids[0],
+                resize_h: true,
+                resize_v: false,
+                h_boundary_path: Some(vec![]),
+                v_boundary_path: None,
+            },
+            false,
+        );
+
+        let targets = wm.collect_resize_size_targets();
+        let target_ids: Vec<FrameId> = targets.iter().map(|t| t.frame_id).collect();
+        assert_eq!(target_ids, ws2_ids);
+        assert_eq!(targets[0].bounds, Rect::new(1920, 0, 2560, 1440));
+    }
+
+    #[test]
+    fn resize_size_targets_keyboard_resize_mode_and_fixed_dimensions() {
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        let left = ids[0];
+        let right = ids[1];
+        tree.find_frame_mut(left).unwrap().add_window(WindowRef {
+            window_id: 7,
+            app_id: "steam_app_123".into(),
+            title: "Game".into(),
+        });
+
+        let mut wm = make_test_wm(tree);
+        let ws_name = wm.workspaces.workspaces[0].name.clone();
+        wm.app_bindings.bindings.insert(
+            "steam_app_123".into(),
+            vec![crate::app_bindings::BoundLocation {
+                workspace: ws_name,
+                frame_index: 0,
+                fixed_dimensions: Some((1280, 720)),
+            }],
+        );
+
+        // Entering resize mode shows focused frame immediately (with fixed dimensions respected).
+        wm.mode = InputMode::Resize;
+        let targets = wm.collect_resize_size_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].frame_id, left);
+        assert_eq!((targets[0].width, targets[0].height), (1280, 720));
+        assert_eq!(
+            targets[0].accent_color,
+            crate::config::hex_to_argb(crate::rendering::RESIZE_MODE_BORDER_HEX)
+        );
+
+        // After stepping the split in resize mode, both affected frames are shown.
+        let affected = wm.workspaces.workspaces[0]
+            .root
+            .resize_frame_affected(left, Direction::Right, 0.05);
+        wm.resize_mode_frames = affected;
+        let targets = wm.collect_resize_size_targets();
+        let target_ids: Vec<FrameId> = targets.iter().map(|t| t.frame_id).collect();
+        assert_eq!(target_ids, vec![left, right]);
+        // Right frame shrunk from 0.50 to 0.45 of (1920 - 4) = 1916 => left=1053, right=863.
+        assert_eq!((targets[1].width, targets[1].height), (863 - 4, 1080 - 4 - TAB_BAR_HEIGHT));
     }
 }
