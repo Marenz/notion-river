@@ -56,7 +56,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 - **Focused on top** — the focused half is always drawn above its sibling
 
 ### Floating
-- **Auto-float dialogs** — secondary windows from bound apps float automatically
+- **Auto-float dialogs** — parented windows and fixed-hint popups float automatically
 - **Auto-float notifications** — untitled popups (e.g. Thunderbird) float in the top-right corner
 - **Drag to move** — `Super+LMB` moves floating windows
 - **Focus-follows-mouse** — hover over a floating window to focus it
@@ -82,10 +82,10 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 - **Focus-follows-mouse** — works across frames, monitors, and floating windows
 
 ### Multi-Monitor
-- **Per-output workspaces** — each workspace assigned to a preferred output
-- **Hotplug support** — per-monitor memory (EDID-keyed) remembers which workspace was last shown on each physical monitor
+- **Per-output workspaces** — each workspace assigned via its `output` (`preferred_output`) matcher chain
+- **Hotplug support** — EDID-based identity keeps output assignment deterministic across port changes
 - **Graceful disconnect** — workspaces stay intact when a monitor disconnects
-- **Automatic restore** — reconnecting monitors restores previous layout
+- **Automatic restore** — reconnecting monitors restores saved physical layouts and preferred workspaces
 
 ### Other
 - **State persistence** — layout, windows, tabs, bindings survive reboots
@@ -101,7 +101,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 ### Requirements
 
 - [River](https://codeberg.org/river/river) 0.4.x+ (uses `river-window-management-v1` protocol)
-- Rust 1.75+
+- Rust 1.85+ (Edition 2024)
 - `waybar` for status bar
 - `foot` or another Wayland terminal
 - `rofi` for the unified window/app launcher
@@ -299,7 +299,7 @@ An entry with the same modifiers and key replaces the profile's binding.
 | `Super+t` | Toggle split orientation |
 | `Super+Shift+t` | Toggle floating split |
 | `Super+x` | Remove empty frame |
-| `Super+Tab` / `Shift+Tab` | Next / previous tab |
+| `Super+Tab` / `Super+Shift+Tab` | Next / previous tab |
 | `Super+1..6` | Switch workspace |
 | `Super+Shift+1..6` | Move window to workspace |
 | `Super+g` / `Super+Shift+g` | Bind app / toggle exclusive binding |
@@ -366,7 +366,10 @@ notion-ctl bind <app_id> <ws> <frame> [WxH]    # Bind app to frame
 notion-ctl unbind <app_id>                      # Remove binding
 notion-ctl set-fixed-dimensions <app_id> <WxH|clear> # Set or clear fixed window size
 notion-ctl save-monitors                         # Persist current monitor layout
-notion-ctl forget-monitors                       # Forget saved monitor layouts
+notion-ctl forget-monitors                       # Forget saved layout for current monitor set
+notion-ctl toggle-floating-split                 # Toggle floating mode on focused split
+notion-ctl set-log-level <level>                 # Change daemon log level (error|warn|info|debug|trace)
+notion-ctl get-log-level                         # Show current daemon log level
 ```
 
 ### Moving a workspace between monitors

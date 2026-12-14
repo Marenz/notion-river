@@ -26,7 +26,8 @@ jobs:
             libcairo2-dev \
             libpango1.0-dev \
             libxkbcommon-dev \
-            libfreetype-dev
+            libfreetype-dev \
+            shellcheck
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -37,8 +38,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Shellcheck helper scripts
+        run: |
+          shellcheck -s sh \
+            notion-river-session \
+            config-examples/notion-volume \
+            config-examples/notion-rofi-window-mode \
+            config-examples/notion-cycle-workspace \
+            config-examples/river-init \
+            config-examples/autostart
+
       - name: Test
-        run: cargo test
+        env:
+          XDG_RUNTIME_DIR: /tmp/notion-river-test-runtime
+        run: |
+          mkdir -p "$XDG_RUNTIME_DIR"
+          cargo test
 
       - name: Build release
         run: cargo build --release

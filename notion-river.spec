@@ -6,7 +6,7 @@ License:        MIT
 URL:            https://github.com/Marenz/notion-river
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  (cargo >= 1.75 or rustup)
+BuildRequires:  (cargo >= 1.85 or rustup)
 BuildRequires:  patch
 BuildRequires:  pkg-config
 BuildRequires:  pkgconfig(wayland-client)
@@ -28,6 +28,7 @@ BuildRequires:  pkgconfig(wlroots-0.20)
 Recommends:     foot
 Recommends:     waybar
 Recommends:     rofi-wayland
+Recommends:     python3
 
 %description
 notion-river is a window manager for the River Wayland compositor that
@@ -65,7 +66,7 @@ install -Dm755 config-examples/notion-cycle-workspace %{buildroot}%{_bindir}/not
 install -Dm755 vendor/river/zig-out/bin/river %{buildroot}%{_bindir}/river
 install -Dm644 notion-river.desktop %{buildroot}%{_datadir}/wayland-sessions/notion-river.desktop
 install -dm755 %{buildroot}%{_datadir}/notion-river/examples
-install -Dm644 config-examples/start-river %{buildroot}%{_datadir}/notion-river/examples/start-river
+install -Dm755 config-examples/start-river %{buildroot}%{_datadir}/notion-river/examples/start-river
 install -Dm755 config-examples/river-init %{buildroot}%{_datadir}/notion-river/examples/river-init
 install -Dm644 config-examples/autostart %{buildroot}%{_datadir}/notion-river/examples/autostart
 install -Dm644 config.example.toml %{buildroot}%{_datadir}/notion-river/examples/config.toml

@@ -4,8 +4,8 @@ Priority: optional
 Maintainer: Marenz <marenz@users.noreply.github.com>
 Build-Depends:
  debhelper-compat (= 13),
- cargo (>= 1.75),
- rustc (>= 1.75),
+ cargo (>= 1.85),
+ rustc (>= 1.85),
  pkg-config,
  libwayland-dev,
  libcairo2-dev,
@@ -31,6 +31,7 @@ Recommends:
  foot,
  waybar,
  rofi-wayland,
+ python3,
 Description: Notion/Ion3-style static tiling window manager for River
  notion-river is a window manager for the River Wayland compositor that
  implements static tiling from the Notion WM. The screen layout is a
