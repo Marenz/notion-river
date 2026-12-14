@@ -612,7 +612,6 @@ mod tests {
         let mut workspaces = WorkspaceManager::new(&[
             workspace_config("main"), workspace_config("social"), workspace_config("term"),
         ], 0.5);
-        workspaces.monitor_memory = crate::monitor_memory::MonitorMemory::default();
         for (id, description) in [(1, "center"), (2, "portrait")] {
             let mut output = Output::new(OutputId(id));
             output.description = Some(description.into());
@@ -634,7 +633,6 @@ mod tests {
         assert_eq!(workspaces.output_workspace[&OutputId(1)], WorkspaceId(0));
         assert_eq!(workspaces.output_workspace[&OutputId(2)], WorkspaceId(2));
         assert!(workspaces.workspaces[1].active_output.is_none());
-        assert!(workspaces.monitor_memory.entries.is_empty());
     }
 
     fn floating_split() -> SavedNode {

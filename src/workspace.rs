@@ -185,11 +185,7 @@ mod tests {
                 ])),
             ),
         ];
-        let mut wm = WorkspaceManager::new(&configs, 0.5);
-        // Tests must not touch (read or write) the user's real
-        // monitor-memory.json. Replace whatever load() pulled in.
-        wm.monitor_memory = crate::monitor_memory::MonitorMemory::default();
-        wm
+        WorkspaceManager::new(&configs, 0.5)
     }
 
     fn workspace_for(wm: &WorkspaceManager, oid: OutputId) -> Option<&str> {
@@ -243,7 +239,6 @@ mod tests {
         let mut wm = live_move_setup();
         let preferences: Vec<_> = wm.workspaces.iter()
             .map(|w| w.preferred_output.clone()).collect();
-        let memory = wm.monitor_memory.entries.clone();
         let frames = wm.workspace_by_name("term").unwrap().root.all_frame_ids();
 
         wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
@@ -253,7 +248,6 @@ mod tests {
         assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
         assert!(wm.workspace_by_name("work").unwrap().active_output.is_none());
         assert_eq!(wm.focused_workspace().name, "term");
-        assert_eq!(wm.monitor_memory.entries, memory);
         assert_eq!(wm.workspaces.iter().map(|w| w.preferred_output.clone())
             .collect::<Vec<_>>(), preferences);
         assert_eq!(wm.workspace_by_name("term").unwrap().root.all_frame_ids(), frames);
@@ -323,29 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_overrides_preferred_on_subsequent_runs() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
-            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
-        ];
-        // Pretend the user moved utility to the portrait monitor and that got
-        // memorized.
-        wm.monitor_memory
-            .record("edid:LG 507NTFALB971".into(), "utility".into());
-        wm.reassign_outputs();
-
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("utility"));
-        // main still belongs on center via preferred_output.
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        // social loses portrait but should not snap to center; it falls
-        // through to laptop via its second preference.
-        // (eDP-1 is taken by work first via config order; social ends up
-        // unplaced or taking the center fallback.) See next test for detail.
-    }
-
-    #[test]
     fn unplugging_a_monitor_keeps_others_unchanged() {
         let mut wm = three_workspace_setup();
         wm.outputs = vec![
@@ -371,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn replugging_restores_remembered_workspace() {
+    fn replugging_restores_preferred_workspace() {
         let mut wm = three_workspace_setup();
         wm.outputs = vec![
             named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
@@ -379,11 +350,8 @@ mod tests {
             named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
         ];
         wm.reassign_outputs();
-        // Pretend the user moved term onto the portrait, persisting that.
-        wm.monitor_memory
-            .record("edid:LG 507NTFALB971".into(), "term".into());
 
-        // Unplug.
+        // Unplug portrait.
         wm.remove_output(OutputId(30));
         wm.reassign_outputs();
         assert!(workspace_for(&wm, OutputId(30)).is_none());
@@ -400,38 +368,7 @@ mod tests {
         ));
         wm.reassign_outputs();
 
-        assert_eq!(workspace_for(&wm, OutputId(40)), Some("term"));
-    }
-
-    #[test]
-    fn temporary_switch_during_partial_replug_does_not_overwrite_memory() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 640, 1440, 1280, 800),
-            named_output(20, "DP-7", "LG 507NTFALB971", 2560, 0, 1440, 2560),
-            named_output(30, "DP-3", "LG 503NTWG54001", 0, 0, 2560, 1440),
-        ];
-        wm.monitor_memory
-            .record("edid:Sharp 0x1515".into(), "work".into());
-        wm.monitor_memory
-            .record("edid:LG 507NTFALB971".into(), "term".into());
-        wm.monitor_memory
-            .record("edid:LG 503NTWG54001".into(), "main".into());
-        wm.reassign_outputs();
-
-        wm.remove_output(OutputId(30));
-        wm.reassign_outputs();
-
-        wm.switch_workspace("main");
-
-        assert_eq!(
-            wm.monitor_memory.get("edid:LG 507NTFALB971"),
-            Some("term")
-        );
-        assert_eq!(
-            wm.monitor_memory.get("edid:LG 503NTWG54001"),
-            Some("main")
-        );
+        assert_eq!(workspace_for(&wm, OutputId(40)), Some("social"));
     }
 
     #[test]
@@ -458,54 +395,79 @@ mod tests {
     }
 
     #[test]
-    fn same_resolution_monitors_do_not_collide() {
+    fn duplicate_edid_second_monitor_triggers_reassignment() {
         let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(
-                20,
-                "DP-3",
-                "LG Electronics LG HDR 4K 503NTWG54001",
-                1280,
-                0,
-                3840,
-                2160,
-            ),
-            named_output(
-                30,
-                "DP-7",
-                "LG Electronics LG HDR 4K 507NTFALB971",
-                5120,
-                0,
-                3840,
-                2160,
-            ),
-        ];
-        wm.monitor_memory.record(
-            "edid:LG Electronics LG HDR 4K 503NTWG54001".into(),
-            "main".into(),
-        );
-        wm.monitor_memory.record(
-            "edid:LG Electronics LG HDR 4K 507NTFALB971".into(),
-            "social".into(),
-        );
-        wm.monitor_memory
-            .record("edid:Sharp 0x1515".into(), "work".into());
-
+        wm.outputs = vec![named_output(
+            10,
+            "DP-1",
+            "Generic 4K Monitor",
+            0,
+            0,
+            3840,
+            2160,
+        )];
         wm.maybe_reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("main"));
 
-        wm.workspaces[0].active_output = Some(OutputId(30));
-        wm.workspaces[3].active_output = Some(OutputId(20));
-        wm.output_workspace.insert(OutputId(30), super::WorkspaceId(0));
-        wm.output_workspace.insert(OutputId(20), super::WorkspaceId(3));
+        // Plug in an identical second monitor with the exact same EDID string.
+        wm.outputs.push(named_output(
+            20,
+            "DP-2",
+            "Generic 4K Monitor",
+            3840,
+            0,
+            3840,
+            2160,
+        ));
+        wm.maybe_reassign_outputs();
+        assert!(workspace_for(&wm, OutputId(20)).is_some());
+    }
 
+    #[test]
+    fn auto_created_workspace_has_valid_focused_frame() {
+        let mut wm = WorkspaceManager::new(&[ws("main", None)], 0.5);
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1920, 1080),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1920, 0, 2560, 1440),
+        ];
         wm.reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
+
+        let auto_ws = wm
+            .workspaces
+            .iter()
+            .find(|w| w.auto_created)
+            .expect("second output should get an auto workspace");
+        assert!(
+            auto_ws.root.find_frame(auto_ws.focused_frame).is_some(),
+            "auto workspace focused_frame {:?} must exist in its split tree",
+            auto_ws.focused_frame
+        );
+    }
+
+    #[test]
+    fn reassign_heals_hidden_focused_workspace() {
+        let mut wm = three_workspace_setup();
+        // Only laptop connected -> "main" wins the single monitor; "social" (idx 3) is hidden.
+        wm.outputs = vec![named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1280, 800)];
+        wm.focused_workspace = super::WorkspaceId(3); // "social"
+        wm.reassign_outputs();
+        assert_eq!(wm.focused_workspace().name, "main");
+        assert_eq!(wm.focused_workspace().active_output, Some(OutputId(10)));
+    }
+
+    #[test]
+    fn empty_workspace_config_synthesizes_default_workspace() {
+        let wm = WorkspaceManager::new(&[], 0.5);
+        assert_eq!(wm.workspaces.len(), 1);
+        assert_eq!(wm.focused_workspace().name, "main");
+    }
+
+    #[test]
+    fn switch_workspace_without_outputs_does_not_fabricate_output_zero() {
+        let mut wm = three_workspace_setup();
+        wm.switch_workspace("social");
+        assert!(wm.workspace_by_name("social").unwrap().active_output.is_none());
+        assert!(!wm.output_workspace.contains_key(&OutputId(0)));
     }
 
     #[test]
@@ -641,22 +603,19 @@ pub struct WorkspaceManager {
     pub output_workspace: std::collections::HashMap<OutputId, WorkspaceId>,
     /// The globally focused workspace.
     pub focused_workspace: WorkspaceId,
-    /// Per-monitor memory of "last workspace shown here". Persisted to disk.
-    /// Loaded once on startup; updated whenever an assignment changes.
-    pub monitor_memory: crate::monitor_memory::MonitorMemory,
     /// Set to true when output layout changes and stabilizes.
     /// Consumed by the manage cycle to fire the outputs-changed hook.
     pub outputs_changed: bool,
-    /// Snapshot of monitor keys present the last time `reassign_outputs` ran.
-    /// Used to decide whether the connected-monitor set actually changed.
-    last_connected_keys: std::collections::BTreeSet<String>,
-    /// Explicit workspace moves for this session; never written to config or memory.
+    /// Multiset snapshot of monitor keys present the last time `reassign_outputs`
+    /// ran (counts distinguish identical-EDID monitors).
+    last_connected_keys: std::collections::BTreeMap<String, usize>,
+    /// Explicit workspace moves for this session; never written to config.
     moved_outputs: std::collections::HashMap<WorkspaceId, OutputId>,
 }
 
 impl WorkspaceManager {
     pub fn new(workspace_configs: &[crate::config::WorkspaceConfig], default_ratio: f32) -> Self {
-        let workspaces: Vec<Workspace> = workspace_configs
+        let mut workspaces: Vec<Workspace> = workspace_configs
             .iter()
             .enumerate()
             .map(|(i, cfg)| {
@@ -682,6 +641,21 @@ impl WorkspaceManager {
             })
             .collect();
 
+        if workspaces.is_empty() {
+            let root = SplitNode::single_frame();
+            let focused_frame = root.first_frame_id();
+            log::warn!("No workspaces configured; creating fallback 'main' workspace");
+            workspaces.push(Workspace {
+                id: WorkspaceId(0),
+                name: "main".to_string(),
+                preferred_output: Vec::new(),
+                active_output: None,
+                root,
+                focused_frame,
+                auto_created: false,
+            });
+        }
+
         let focused_workspace = WorkspaceId(0);
 
         Self {
@@ -689,9 +663,8 @@ impl WorkspaceManager {
             outputs: Vec::new(),
             output_workspace: std::collections::HashMap::new(),
             focused_workspace,
-            monitor_memory: crate::monitor_memory::MonitorMemory::load(),
             outputs_changed: false,
-            last_connected_keys: std::collections::BTreeSet::new(),
+            last_connected_keys: std::collections::BTreeMap::new(),
             moved_outputs: std::collections::HashMap::new(),
         }
     }
@@ -786,30 +759,33 @@ impl WorkspaceManager {
         self.output_workspace.insert(output_id, ws_id);
     }
 
-    /// Build the set of stable monitor keys for currently-connected outputs.
-    /// Outputs without enough info to produce a key are skipped.
-    fn connected_monitor_keys(&self) -> std::collections::BTreeSet<String> {
-        self.outputs
+    /// Build the multiset of stable monitor keys for currently-connected
+    /// outputs. Outputs without enough info to produce a key are skipped.
+    fn connected_monitor_keys(&self) -> std::collections::BTreeMap<String, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for key in self
+            .outputs
             .iter()
-            .filter(|o| !o.removed && o.width > 0)
+            .filter(|o| !o.removed && o.width > 0 && o.height > 0)
             .filter_map(crate::monitor_memory::monitor_key)
-            .collect()
+        {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        counts
     }
 
     /// Re-assign workspaces to outputs.
     ///
-    /// One pass, fully deterministic, with three tiers per output:
+    /// One pass, fully deterministic:
     ///
-    /// 1. **Per-monitor memory**: if `monitor_memory` knows what was last shown
-    ///    on this physical monitor, put that workspace back.
+    /// 1. **Session live moves**: preserve any live `move-workspace` target
+    ///    whose output is still connected.
     /// 2. **Preferred-output match**: walk workspaces in config order, place the
-    ///    first unplaced workspace whose `preferred_output` chain resolves to
-    ///    this output.
+    ///    lowest-rank matching workspace for each output.
     /// 3. **Any remaining**: first unplaced workspace in config order.
     ///
-    /// Outputs that gain a placement also have their memory updated. Workspaces
-    /// that don't get placed remain invisible (`active_output = None`), which is
-    /// fine — they're still switch-to-able.
+    /// Workspaces that don't get placed remain invisible (`active_output = None`),
+    /// which is fine — they're still switch-to-able.
     ///
     /// Wipes existing assignments first so this function is idempotent and
     /// independent of prior state. Called only when the connected-monitor set
@@ -855,7 +831,7 @@ impl WorkspaceManager {
         let mut output_ids: Vec<OutputId> = self
             .outputs
             .iter()
-            .filter(|o| !o.removed && o.width > 0)
+            .filter(|o| !o.removed && o.width > 0 && o.height > 0)
             .map(|o| o.id)
             .collect();
         output_ids.sort_by_key(|o| o.0);
@@ -871,35 +847,7 @@ impl WorkspaceManager {
             }
         }
 
-        // Tier 1: monitor memory.
-        for &oid in &output_ids {
-            if self.output_workspace.contains_key(&oid) {
-                continue;
-            }
-            let key = match self.output(oid).and_then(crate::monitor_memory::monitor_key) {
-                Some(k) => k,
-                None => continue,
-            };
-            let remembered_name = match self.monitor_memory.get(&key) {
-                Some(name) => name.to_owned(),
-                None => continue,
-            };
-            let ws_id = self
-                .workspaces
-                .iter()
-                .find(|ws| ws.name == remembered_name && !placed.contains(&ws.id))
-                .map(|ws| ws.id);
-            if let Some(ws_id) = ws_id {
-                self.assign_workspace_to_output(ws_id, oid);
-                placed.insert(ws_id);
-                log::info!(
-                    "Assigned workspace '{}' to monitor '{key}' (from memory)",
-                    self.workspaces[ws_id.0].name,
-                );
-            }
-        }
-
-        // Tier 2: preferred-output match. For each output pick the workspace
+        // Tier 1: preferred-output match. For each output pick the workspace
         // with the strongest (lowest-rank) preference that resolves to it,
         // falling back to config order on ties. This ensures a workspace whose
         // primary preference is a given monitor wins over one that only lists
@@ -954,6 +902,21 @@ impl WorkspaceManager {
         // Auto-create workspaces for any outputs we still couldn't fill.
         self.ensure_all_outputs_have_workspace();
 
+        // Ensure focus never stays stranded on a hidden workspace when at least
+        // one visible workspace exists (e.g. undocked startup).
+        if self
+            .workspaces
+            .get(self.focused_workspace.0)
+            .is_none_or(|ws| ws.active_output.is_none())
+            && let Some(first_visible) = self
+                .workspaces
+                .iter()
+                .find(|ws| ws.active_output.is_some())
+                .map(|ws| ws.id)
+        {
+            self.focused_workspace = first_visible;
+        }
+
         self.last_connected_keys = connected_keys;
         self.outputs_changed = true;
     }
@@ -971,7 +934,12 @@ impl WorkspaceManager {
         let empty_outputs: Vec<OutputId> = self
             .outputs
             .iter()
-            .filter(|o| !o.removed && o.width > 0 && !self.output_workspace.contains_key(&o.id))
+            .filter(|o| {
+                !o.removed
+                    && o.width > 0
+                    && o.height > 0
+                    && !self.output_workspace.contains_key(&o.id)
+            })
             .map(|o| o.id)
             .collect();
 
@@ -983,14 +951,16 @@ impl WorkspaceManager {
 
             let name = format!("auto:{output_label}");
             let id = WorkspaceId(self.workspaces.len());
+            let root = SplitNode::single_frame();
+            let focused_frame = root.first_frame_id();
             log::info!("Auto-creating workspace '{name}' for unoccupied output");
             self.workspaces.push(Workspace {
                 id,
                 name,
                 preferred_output: Vec::new(),
                 active_output: None,
-                root: SplitNode::single_frame(),
-                focused_frame: FrameId(0),
+                root,
+                focused_frame,
                 auto_created: true,
             });
             self.assign_workspace_to_output(id, output_id);
@@ -1007,10 +977,6 @@ impl WorkspaceManager {
     ///
     /// Whichever workspace was previously on the chosen output gets pushed to
     /// invisible — it isn't deleted, so the user can switch back to it.
-    ///
-    /// This intentionally does not persist monitor memory. Switching a
-    /// workspace during dock hotplug is often just a rescue action while the
-    /// preferred monitor is absent, not a new long-term monitor assignment.
     pub fn switch_workspace(&mut self, target_name: &str) {
         let target_ws = match self.workspaces.iter().find(|w| w.name == target_name) {
             Some(ws) => ws.id,
@@ -1026,15 +992,30 @@ impl WorkspaceManager {
             return;
         }
 
-        let preferred_output = self.moved_outputs.get(&target_ws).copied().or_else(|| {
+        let moved_output = self.moved_outputs.get(&target_ws).copied().filter(|oid| {
+            self.output(*oid)
+                .is_some_and(|o| !o.removed && o.width > 0 && o.height > 0)
+        });
+        let preferred_output = moved_output.or_else(|| {
             find_preferred_output(&self.workspaces[target_ws.0].preferred_output, &self.outputs)
         });
 
-        let target_output = preferred_output.unwrap_or_else(|| {
-            self.workspaces[self.focused_workspace.0]
-                .active_output
-                .unwrap_or(OutputId(0))
-        });
+        let Some(target_output) = preferred_output
+            .or_else(|| {
+                self.workspaces
+                    .get(self.focused_workspace.0)
+                    .and_then(|ws| ws.active_output)
+            })
+            .or_else(|| {
+                self.outputs
+                    .iter()
+                    .find(|o| !o.removed && o.width > 0 && o.height > 0)
+                    .map(|o| o.id)
+            })
+        else {
+            log::warn!("Cannot switch to workspace '{target_name}': no live outputs available");
+            return;
+        };
 
         // Push the existing occupant aside.
         let displaced_ws: Option<WorkspaceId> = self.output_workspace.get(&target_output).copied();

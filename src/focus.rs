@@ -97,8 +97,6 @@ mod tests {
         outputs: Vec<(OutputId, &str, i32, i32, i32, i32)>,
     ) -> WorkspaceManager {
         let mut wm = WorkspaceManager::new(configs, 0.5);
-        // Don't touch the user's real monitor-memory.json from tests.
-        wm.monitor_memory = crate::monitor_memory::MonitorMemory::default();
         for (oid, name, x, y, w, h) in outputs {
             let mut output = Output::new(oid);
             output.name = Some(name.to_string());
@@ -418,8 +416,6 @@ mod tests {
                 },
             ];
             let mut wm = WindowManager::new(config);
-            // Don't touch the user's real monitor-memory.json from tests.
-            wm.workspaces.monitor_memory = crate::monitor_memory::MonitorMemory::default();
 
             // WindowManager::new loads saved layout state from the user's
             // ~/.config/notion-river/notion-river-state.json which makes
