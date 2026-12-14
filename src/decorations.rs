@@ -94,19 +94,11 @@ impl DecorationManager {
         } else {
             2.0
         };
-        let buffer_scale = scale.ceil() as i32;
-        let width = (frame_width as f64 * scale).round() as i32;
-        let height = (TAB_BAR_HEIGHT as f64 * scale).round() as i32;
+        let buffer_scale = scale.ceil().max(1.0) as i32;
 
-        if width <= 0 || height <= 0 {
+        if frame_width <= 0 || TAB_BAR_HEIGHT <= 0 {
             return;
         }
-
-        // Compute a simple hash to avoid unnecessary redraws
-        let content_hash = compute_hash(frame, is_focused_frame, width)
-            ^ (buffer_scale as u64).wrapping_mul(0x9e3779b9)
-            ^ bound_tabs_hash(bound_tabs)
-            ^ (hovered_tab.unwrap_or(usize::MAX) as u64).wrapping_mul(0x6c62272e);
 
         let surface_to_window = &mut self.surface_to_window;
         let dec = self.decorations.entry(window_id).or_insert_with(|| {
@@ -125,6 +117,24 @@ impl DecorationManager {
                 last_scale: 0,
             }
         });
+
+        // Without wp_viewporter, Wayland requires buffer dimensions to be exact
+        // multiples of wl_surface.set_buffer_scale (or wl_surface::invalid_size).
+        let (width, height) = if dec.viewport.is_some() {
+            (
+                (frame_width as f64 * scale).round().max(1.0) as i32,
+                (TAB_BAR_HEIGHT as f64 * scale).round().max(1.0) as i32,
+            )
+        } else {
+            (frame_width * buffer_scale, TAB_BAR_HEIGHT * buffer_scale)
+        };
+
+        // Compute a simple hash to avoid unnecessary redraws
+        let content_hash = compute_hash(frame, is_focused_frame, width)
+            ^ (height as u64).wrapping_mul(0x517cc1b7)
+            ^ (buffer_scale as u64).wrapping_mul(0x9e3779b9)
+            ^ bound_tabs_hash(bound_tabs)
+            ^ (hovered_tab.unwrap_or(usize::MAX) as u64).wrapping_mul(0x6c62272e);
 
         // Use viewport for pixel-perfect fractional scaling:
         // buffer_scale=1, render at exact physical resolution,
@@ -152,8 +162,12 @@ impl DecorationManager {
                 pool.destroy();
             }
 
-            let stride = width * 4;
-            let size = stride * height;
+            let Some(stride) = width.checked_mul(4) else {
+                return;
+            };
+            let Some(size) = stride.checked_mul(height) else {
+                return;
+            };
 
             let fd = match create_shm_file(size as usize) {
                 Ok(fd) => fd,
@@ -407,8 +421,10 @@ impl EmptyFrameManager {
                         pixels[y * w + x] = 0x00000000;
                         continue;
                     }
-                    let on_border =
-                        y < border_w || y >= h - border_w || x < border_w || x >= w - border_w;
+                    let on_border = y < border_w
+                        || y >= h.saturating_sub(border_w)
+                        || x < border_w
+                        || x >= w.saturating_sub(border_w);
                     pixels[y * w + x] = if on_border { color } else { fill };
                 }
             }
@@ -598,13 +614,16 @@ fn draw_tab_bar_pixels(
             colors.tab_inactive
         };
 
-        let x_start = tab_idx * (base_tab_w + gap);
+        let x_start = (tab_idx * (base_tab_w + gap)).min(width);
         let x_end = if tab_idx == num_tabs - 1 {
             width
         } else {
-            x_start + base_tab_w
+            (x_start + base_tab_w).min(width)
         };
-        let tab_w = x_end - x_start;
+        let tab_w = x_end.saturating_sub(x_start);
+        if tab_w == 0 {
+            continue;
+        }
 
         for y in 0..height {
             for x in x_start..x_end {
@@ -685,10 +704,10 @@ fn draw_text(
     color: u32,
     x_max: usize,
 ) {
-    let width = x_max - x0;
-    if width == 0 || height == 0 {
+    if x_max <= x0 || height == 0 {
         return;
     }
+    let width = x_max - x0;
 
     let color_r = ((color >> 16) & 0xFF) as f64 / 255.0;
     let color_g = ((color >> 8) & 0xFF) as f64 / 255.0;
@@ -757,19 +776,25 @@ fn draw_text(
                 continue;
             }
 
-            // Alpha blend onto existing background
+            // Alpha blend premultiplied Cairo ARgb32 onto existing background:
+            // Cairo's (r, g, b) are already premultiplied by alpha.
             let alpha = a as f32 / 255.0;
+            let inv_alpha = 1.0 - alpha;
             let bg = pixels[dst_y * stride + dst_x];
+            let bg_a = ((bg >> 24) & 0xFF) as f32;
             let bg_r = ((bg >> 16) & 0xFF) as f32;
             let bg_g = ((bg >> 8) & 0xFF) as f32;
             let bg_b = (bg & 0xFF) as f32;
 
-            let out_r = (r as f32 * alpha / alpha.max(0.01) * alpha + bg_r * (1.0 - alpha)) as u32;
-            let out_g = (g as f32 * alpha / alpha.max(0.01) * alpha + bg_g * (1.0 - alpha)) as u32;
-            let out_b = (b as f32 * alpha / alpha.max(0.01) * alpha + bg_b * (1.0 - alpha)) as u32;
+            let out_a = (a as f32 + bg_a * inv_alpha).round() as u32;
+            let out_r = (r as f32 + bg_r * inv_alpha).round() as u32;
+            let out_g = (g as f32 + bg_g * inv_alpha).round() as u32;
+            let out_b = (b as f32 + bg_b * inv_alpha).round() as u32;
 
-            pixels[dst_y * stride + dst_x] =
-                0xFF000000 | (out_r.min(255) << 16) | (out_g.min(255) << 8) | out_b.min(255);
+            pixels[dst_y * stride + dst_x] = (out_a.min(255) << 24)
+                | (out_r.min(255) << 16)
+                | (out_g.min(255) << 8)
+                | out_b.min(255);
         }
     }
 }
@@ -908,6 +933,15 @@ fn fill_label_backdrop(
 
 // ── Drag preview overlay ─────────────────────────────────────────────────
 
+/// Premultiply a straight-alpha ARGB8888 pixel for Wayland `wl_shm::Format::Argb8888`.
+fn premultiply_argb(argb: u32) -> u32 {
+    let a = (argb >> 24) & 0xFF;
+    let r = (((argb >> 16) & 0xFF) * a + 127) / 255;
+    let g = (((argb >> 8) & 0xFF) * a + 127) / 255;
+    let b = ((argb & 0xFF) * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Visual overlay showing drop zones during window drag.
 #[derive(Debug, Default)]
 pub struct DragPreview {
@@ -917,9 +951,31 @@ pub struct DragPreview {
     buffer: Option<WlBuffer>,
     pool: Option<WlShmPool>,
     visible: bool,
+    last_rect: Option<Rect>,
+    last_zone_label: &'static str,
 }
 
-/// Color with alpha for preview zones (ARGB premultiplied)
+impl Drop for DragPreview {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
+        if let Some(node) = self.node.take() {
+            node.destroy();
+        }
+        if let Some(ss) = self.shell_surface.take() {
+            ss.destroy();
+        }
+        if let Some(s) = self.surface.take() {
+            s.destroy();
+        }
+    }
+}
+
+/// Straight-alpha ARGB colors for preview zones (premultiplied when rendered).
 const PREVIEW_TAB: u32 = 0x4089b4fa; // blue, semi-transparent
 const PREVIEW_SPLIT: u32 = 0x40a6e3a1; // green, semi-transparent
 const PREVIEW_SWAP: u32 = 0x40fab387; // peach, semi-transparent
@@ -949,9 +1005,25 @@ impl DragPreview {
     ) {
         use crate::pointer_ops::DropZone;
 
-        // Create surface if needed
+        let (px, py, pw, ph) = (area.x, area.y, area.width, area.height);
+        if pw <= 0 || ph <= 0 {
+            return;
+        }
+
+        let label = zone.label();
+        if self.visible && self.last_rect == Some(*area) && self.last_zone_label == label {
+            if let Some(ref node) = self.node {
+                node.place_top();
+            }
+            return;
+        }
+
+        // Create surface if needed (with empty input region so it never steals clicks)
         if self.surface.is_none() {
             let surface = compositor.create_surface(qh, ());
+            let empty_region = compositor.create_region(qh, ());
+            surface.set_input_region(Some(&empty_region));
+            empty_region.destroy();
             let shell_surface = wm_proxy.get_shell_surface(&surface, qh, ());
             let node = shell_surface.get_node(qh, ());
             self.surface = Some(surface);
@@ -959,16 +1031,22 @@ impl DragPreview {
             self.node = Some(node);
         }
 
-        let (px, py, pw, ph) = (area.x, area.y, area.width, area.height);
-
-        if pw <= 0 || ph <= 0 {
-            return;
-        }
-
         let (color, border, label_bg) = match zone {
-            DropZone::Tab => (PREVIEW_TAB, PREVIEW_TAB_BORDER, PREVIEW_TAB_LABEL_BG),
-            DropZone::Swap => (PREVIEW_SWAP, PREVIEW_SWAP_BORDER, PREVIEW_SWAP_LABEL_BG),
-            _ => (PREVIEW_SPLIT, PREVIEW_SPLIT_BORDER, PREVIEW_SPLIT_LABEL_BG),
+            DropZone::Tab => (
+                premultiply_argb(PREVIEW_TAB),
+                premultiply_argb(PREVIEW_TAB_BORDER),
+                premultiply_argb(PREVIEW_TAB_LABEL_BG),
+            ),
+            DropZone::Swap => (
+                premultiply_argb(PREVIEW_SWAP),
+                premultiply_argb(PREVIEW_SWAP_BORDER),
+                premultiply_argb(PREVIEW_SWAP_LABEL_BG),
+            ),
+            _ => (
+                premultiply_argb(PREVIEW_SPLIT),
+                premultiply_argb(PREVIEW_SPLIT_BORDER),
+                premultiply_argb(PREVIEW_SPLIT_LABEL_BG),
+            ),
         };
 
         // Destroy old buffer
@@ -979,8 +1057,12 @@ impl DragPreview {
             pool.destroy();
         }
 
-        let stride = pw * 4;
-        let size = stride * ph;
+        let Some(stride) = pw.checked_mul(4) else {
+            return;
+        };
+        let Some(size) = stride.checked_mul(ph) else {
+            return;
+        };
         let fd = match create_shm_file(size as usize) {
             Ok(fd) => fd,
             Err(_) => return,
@@ -1008,12 +1090,15 @@ impl DragPreview {
         let bw = 2usize;
         for y in 0..h {
             for x in 0..w {
-                let on_border = y < bw || y >= h - bw || x < bw || x >= w - bw;
+                let on_border = y < bw
+                    || y >= h.saturating_sub(bw)
+                    || x < bw
+                    || x >= w.saturating_sub(bw);
                 pixels[y * w + x] = if on_border { border } else { color };
             }
         }
 
-        draw_centered_label(pixels, w, h, zone.label(), PREVIEW_LABEL, label_bg);
+        draw_centered_label(pixels, w, h, label, PREVIEW_LABEL, label_bg);
 
         unsafe {
             libc::munmap(map, size as usize);
@@ -1040,13 +1125,15 @@ impl DragPreview {
         self.buffer = Some(buffer);
         self.pool = Some(pool);
         self.visible = true;
+        self.last_rect = Some(*area);
+        self.last_zone_label = label;
     }
 
     pub fn hide(&mut self) {
         if !self.visible {
             return;
         }
-        // Attach null buffer to hide
+        // Attach null buffer to hide and free SHM resources
         if let Some(ref surface) = self.surface {
             surface.attach(None, 0, 0);
         }
@@ -1056,7 +1143,15 @@ impl DragPreview {
         if let Some(ref surface) = self.surface {
             surface.commit();
         }
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
         self.visible = false;
+        self.last_rect = None;
+        self.last_zone_label = "";
     }
 }
 
@@ -1071,6 +1166,28 @@ pub struct ResizeHighlight {
     buffer: Option<WlBuffer>,
     pool: Option<WlShmPool>,
     visible: bool,
+    last_geom: Option<(i32, i32, i32, i32)>,
+    last_color: u32,
+}
+
+impl Drop for ResizeHighlight {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
+        if let Some(node) = self.node.take() {
+            node.destroy();
+        }
+        if let Some(ss) = self.shell_surface.take() {
+            ss.destroy();
+        }
+        if let Some(s) = self.surface.take() {
+            s.destroy();
+        }
+    }
 }
 
 impl ResizeHighlight {
@@ -1093,15 +1210,6 @@ impl ResizeHighlight {
     ) {
         use crate::layout::Orientation;
 
-        if self.surface.is_none() {
-            let surface = compositor.create_surface(qh, ());
-            let shell_surface = wm_proxy.get_shell_surface(&surface, qh, ());
-            let node = shell_surface.get_node(qh, ());
-            self.surface = Some(surface);
-            self.shell_surface = Some(shell_surface);
-            self.node = Some(node);
-        }
-
         let (px, py, pw, ph) = match orientation {
             Orientation::Horizontal => {
                 (boundary_pos - thickness / 2, area.y, thickness, area.height)
@@ -1113,48 +1221,92 @@ impl ResizeHighlight {
             return;
         }
 
-        // Destroy old buffer
-        if let Some(buf) = self.buffer.take() {
-            buf.destroy();
-        }
-        if let Some(pool) = self.pool.take() {
-            pool.destroy();
-        }
+        let premul_color = premultiply_argb(color);
+        let needs_redraw = !self.visible
+            || self.buffer.is_none()
+            || self.last_geom.is_none_or(|(_, _, lw, lh)| lw != pw || lh != ph)
+            || self.last_color != premul_color;
+        let moved =
+            !self.visible || self.last_geom.is_none_or(|(lx, ly, _, _)| lx != px || ly != py);
 
-        let stride = pw * 4;
-        let size = stride * ph;
-        let fd = match create_shm_file(size as usize) {
-            Ok(fd) => fd,
-            Err(_) => return,
-        };
-
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_fd().as_raw_fd(),
-                0,
-            )
-        };
-        if map == libc::MAP_FAILED {
+        if !needs_redraw && !moved {
+            if let Some(ref node) = self.node {
+                node.place_top();
+            }
             return;
         }
 
-        let pixels = unsafe { std::slice::from_raw_parts_mut(map as *mut u32, (pw * ph) as usize) };
-        pixels.fill(color);
-
-        unsafe {
-            libc::munmap(map, size as usize);
+        if self.surface.is_none() {
+            let surface = compositor.create_surface(qh, ());
+            let empty_region = compositor.create_region(qh, ());
+            surface.set_input_region(Some(&empty_region));
+            empty_region.destroy();
+            let shell_surface = wm_proxy.get_shell_surface(&surface, qh, ());
+            let node = shell_surface.get_node(qh, ());
+            self.surface = Some(surface);
+            self.shell_surface = Some(shell_surface);
+            self.node = Some(node);
         }
 
-        let pool = shm.create_pool(fd.as_fd(), size, qh, ());
-        let buffer = pool.create_buffer(0, pw, ph, stride, wl_shm::Format::Argb8888, qh, ());
+        if needs_redraw {
+            // Destroy old buffer
+            if let Some(buf) = self.buffer.take() {
+                buf.destroy();
+            }
+            if let Some(pool) = self.pool.take() {
+                pool.destroy();
+            }
 
-        if let Some(ref surface) = self.surface {
-            surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, pw, ph);
+            let Some(stride) = pw.checked_mul(4) else {
+                return;
+            };
+            let Some(size) = stride.checked_mul(ph) else {
+                return;
+            };
+            let fd = match create_shm_file(size as usize) {
+                Ok(fd) => fd,
+                Err(_) => return,
+            };
+
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_fd().as_raw_fd(),
+                    0,
+                )
+            };
+            if map == libc::MAP_FAILED {
+                return;
+            }
+
+            let pixels =
+                unsafe { std::slice::from_raw_parts_mut(map as *mut u32, (pw * ph) as usize) };
+            pixels.fill(premul_color);
+
+            unsafe {
+                libc::munmap(map, size as usize);
+            }
+
+            let pool = shm.create_pool(fd.as_fd(), size, qh, ());
+            let buffer = pool.create_buffer(0, pw, ph, stride, wl_shm::Format::Argb8888, qh, ());
+
+            if let Some(ref surface) = self.surface {
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, pw, ph);
+            }
+            self.buffer = Some(buffer);
+            self.pool = Some(pool);
+            self.last_color = premul_color;
+        }
+
+        if let Some(ref node) = self.node {
+            if moved {
+                node.set_position(px, py);
+            }
+            node.place_top();
         }
         if let Some(ref ss) = self.shell_surface {
             ss.sync_next_commit();
@@ -1162,13 +1314,8 @@ impl ResizeHighlight {
         if let Some(ref surface) = self.surface {
             surface.commit();
         }
-        if let Some(ref node) = self.node {
-            node.set_position(px, py);
-            node.place_top();
-        }
 
-        self.buffer = Some(buffer);
-        self.pool = Some(pool);
+        self.last_geom = Some((px, py, pw, ph));
         self.visible = true;
     }
 
@@ -1185,7 +1332,14 @@ impl ResizeHighlight {
         if let Some(ref surface) = self.surface {
             surface.commit();
         }
+        if let Some(buf) = self.buffer.take() {
+            buf.destroy();
+        }
+        if let Some(pool) = self.pool.take() {
+            pool.destroy();
+        }
         self.visible = false;
+        self.last_geom = None;
     }
 }
 
@@ -1735,5 +1889,32 @@ mod tests {
         // Tiny frame flush with bottom-right edge: pill must stay within bounds
         let (x, y) = clamp_badge_position(Rect::new(1890, 1060, 30, 20), bounds, 120, 40);
         assert_eq!((x, y), (1800, 1040));
+    }
+
+    #[test]
+    fn premultiply_argb_scales_rgb_by_alpha() {
+        assert_eq!(premultiply_argb(0xFF_80_40_20), 0xFF_80_40_20);
+        assert_eq!(premultiply_argb(0x00_FF_FF_FF), 0x00_00_00_00);
+        let p = premultiply_argb(0x80_FF_80_00);
+        assert_eq!((p >> 24) & 0xFF, 0x80);
+        assert!(((p >> 16) & 0xFF) <= 0x80);
+        assert!(((p >> 8) & 0xFF) <= 0x41);
+        assert_eq!(p & 0xFF, 0);
+    }
+
+    #[test]
+    fn draw_tab_bar_pixels_survives_narrow_width_and_many_tabs() {
+        let mut frame = Frame::new();
+        for i in 1..=20 {
+            frame.add_window(crate::layout::WindowRef {
+                window_id: i,
+                app_id: "app".into(),
+                title: "A Long Window Title".into(),
+            });
+        }
+        let colors = crate::config::AppearanceConfig::default().colors();
+        let bound = vec![false; 20];
+        let mut pixels = vec![0u32; 8 * 24];
+        draw_tab_bar_pixels(&mut pixels, 8, 24, &frame, true, &bound, None, &colors);
     }
 }

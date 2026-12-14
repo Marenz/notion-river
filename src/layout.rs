@@ -74,12 +74,15 @@ impl FloatRect {
     /// Scale this fractional rect onto `area`, clamped so it never ends up
     /// empty or fully off-area (guards against monitor resizes).
     pub fn to_rect(self, area: Rect) -> Rect {
+        if area.width <= 0 || area.height <= 0 {
+            return Rect::new(area.x, area.y, area.width.max(1), area.height.max(1));
+        }
         let x = area.x + (area.width as f32 * self.x).round() as i32;
         let y = area.y + (area.height as f32 * self.y).round() as i32;
         let w = (area.width as f32 * self.width).round() as i32;
         let h = (area.height as f32 * self.height).round() as i32;
-        let x = x.clamp(area.x, area.x + area.width.saturating_sub(1));
-        let y = y.clamp(area.y, area.y + area.height.saturating_sub(1));
+        let x = x.clamp(area.x, area.x + area.width - 1);
+        let y = y.clamp(area.y, area.y + area.height - 1);
         let w = w.clamp(1, area.width).min(area.x + area.width - x).max(1);
         let h = h.clamp(1, area.height).min(area.y + area.height - y).max(1);
         Rect::new(x, y, w, h)
@@ -2118,5 +2121,14 @@ mod tests {
         // Horizontal resize skips the floating split and resizes the outer normal hsplit.
         let h_affected = tree.resize_frame_affected(top_right, Direction::Left, 0.05);
         assert_eq!(h_affected, vec![left, top_right, bottom_right]);
+    }
+
+    #[test]
+    fn float_rect_to_rect_handles_zero_or_negative_area_without_panicking() {
+        let fr = FloatRect::full();
+        let r0 = fr.to_rect(Rect::new(10, 20, 0, 0));
+        assert_eq!(r0, Rect::new(10, 20, 1, 1));
+        let r_neg = fr.to_rect(Rect::new(5, 5, -10, -20));
+        assert_eq!(r_neg, Rect::new(5, 5, 1, 1));
     }
 }
