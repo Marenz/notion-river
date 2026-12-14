@@ -136,6 +136,11 @@ pub struct WindowManager {
     pub saved_output_workspaces: Vec<(String, String)>,
     /// Suppress WindowInteraction for one manage cycle (after tab click).
     pub suppress_interaction: bool,
+    /// Whether the session is currently locked (disables WM keybindings).
+    pub session_locked: bool,
+    /// Last `(mode, session_locked)` applied to seat XKB bindings, avoiding
+    /// redundant enable/disable requests on every manage cycle.
+    last_applied_binding_mode: Option<(InputMode, bool)>,
     /// Whether a layer-shell surface (e.g. rofi overlay) has keyboard focus.
     pub layer_shell_has_focus: bool,
     /// IPC state for waybar workspace display.
@@ -369,6 +374,8 @@ impl WindowManager {
             saved_tabs,
             saved_output_workspaces,
             suppress_interaction: false,
+            session_locked: false,
+            last_applied_binding_mode: None,
             layer_shell_has_focus: false,
             ipc: None,
             app_bindings: crate::app_bindings::AppBindings::load(),
@@ -661,6 +668,25 @@ impl WindowManager {
     }
 
     fn focus_window_by_id(&mut self, id: u64) {
+        // Handle floating windows (not stored in frame.windows).
+        if let Some(win) = self.windows.iter().find(|w| w.id == id && w.floating) {
+            let owner_ws = win.frame_id.and_then(|fid| {
+                self.workspaces
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.root.find_frame(fid).is_some())
+                    .map(|ws| (ws.id, ws.name.clone(), ws.active_output.is_some()))
+            });
+            if let Some((ws_id, ws_name, was_visible)) = owner_ws {
+                if !was_visible {
+                    self.switch_workspace_hiding_hidden_windows(&ws_name);
+                }
+                self.workspaces.focused_workspace = ws_id;
+            }
+            self.focused_floating = Some(id);
+            return;
+        }
+
         for idx in 0..self.workspaces.workspaces.len() {
             let (ws_id, ws_name, frame_id, was_visible) = {
                 let ws = &self.workspaces.workspaces[idx];
@@ -683,6 +709,7 @@ impl WindowManager {
                 ws.focused_frame = frame_id;
             }
 
+            self.focused_floating = None;
             self.workspaces.focused_workspace = ws_id;
             return;
         }
@@ -1362,7 +1389,9 @@ impl WindowManager {
                 if let Some(layout) = binding.layout_override {
                     proxy.set_layout_override(layout);
                 }
-                proxy.enable();
+                if !self.session_locked && self.mode == InputMode::Normal {
+                    proxy.enable();
+                }
 
                 seat.xkb_bindings.insert(
                     proxy.id(),
@@ -1440,6 +1469,7 @@ impl WindowManager {
             }
 
             seat.new = false;
+            self.last_applied_binding_mode = None;
         }
     }
 
@@ -1467,6 +1497,9 @@ impl WindowManager {
             })
             .collect();
 
+        if self.session_locked {
+            return;
+        }
         let has_keyboard_action = actions.iter().any(|(a, _)| !matches!(a, Action::None));
 
         // Handle window interactions (click-to-focus, tab switching)
@@ -1642,17 +1675,26 @@ impl WindowManager {
         }
     }
 
-    fn update_binding_modes(&self) {
+    fn update_binding_modes(&mut self) {
+        let desired = (self.mode, self.session_locked);
+        if self.last_applied_binding_mode == Some(desired) {
+            return;
+        }
         for seat in self.seats.values() {
             for entry in seat.xkb_bindings.values() {
-                match (self.mode, entry.mode) {
-                    (InputMode::Normal, InputMode::Normal) => entry.proxy.enable(),
-                    (InputMode::Normal, InputMode::Resize) => entry.proxy.disable(),
-                    (InputMode::Resize, InputMode::Resize) => entry.proxy.enable(),
-                    (InputMode::Resize, InputMode::Normal) => entry.proxy.disable(),
+                if self.session_locked {
+                    entry.proxy.disable();
+                } else {
+                    match (self.mode, entry.mode) {
+                        (InputMode::Normal, InputMode::Normal) => entry.proxy.enable(),
+                        (InputMode::Normal, InputMode::Resize) => entry.proxy.disable(),
+                        (InputMode::Resize, InputMode::Resize) => entry.proxy.enable(),
+                        (InputMode::Resize, InputMode::Normal) => entry.proxy.disable(),
+                    }
                 }
             }
         }
+        self.last_applied_binding_mode = Some(desired);
     }
 }
 

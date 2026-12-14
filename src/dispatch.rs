@@ -509,10 +509,14 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 );
             }
             Event::SessionLocked => {
-                log::info!("Session locked");
+                log::info!("Session locked — disabling WM keybindings");
+                state.wm.session_locked = true;
+                proxy.manage_dirty();
             }
             Event::SessionUnlocked => {
-                log::info!("Session unlocked");
+                log::info!("Session unlocked — restoring WM keybindings");
+                state.wm.session_locked = false;
+                proxy.manage_dirty();
             }
             Event::Window { id } => {
                 let window = ManagedWindow::new(id, qh);

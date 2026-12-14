@@ -27,6 +27,7 @@ mod wm;
 mod workspace;
 
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use wayland_client::Connection;
@@ -193,7 +194,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Main event loop — poll both Wayland fd and control socket notify fd.
-    let wayland_fd = event_queue.prepare_read().map(|g| { let fd = g.connection_fd().as_raw_fd(); drop(g); fd }).unwrap_or(-1);
+    let wayland_fd = conn.as_fd().as_raw_fd();
     let control_fd = app_data
         .wm
         .control
@@ -205,6 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if SHUTDOWN.load(Ordering::Relaxed) {
             log::info!("Signal received, saving state and exiting");
             crate::state::save_state(&app_data.wm.workspaces, &app_data.wm.windows);
+            drop(app_data.wm.control.take());
             std::process::exit(0);
         }
 
@@ -254,12 +256,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Process Wayland events (non-blocking dispatch)
         event_queue.dispatch_pending(&mut app_data)?;
         if let Some(guard) = event_queue.prepare_read() {
-            if fds[0].revents & libc::POLLIN != 0 {
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 guard.read()?;
             } else {
                 drop(guard);
             }
             event_queue.dispatch_pending(&mut app_data)?;
+        } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return Err("Wayland compositor disconnected".into());
         }
     }
 }

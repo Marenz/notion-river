@@ -18,6 +18,22 @@ fn ipc_path() -> PathBuf {
         .join("notion-river-workspaces")
 }
 
+/// Escape text for Pango XML markup.
+pub(crate) fn escape_pango(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// What a subscriber wants to receive.
 pub enum SubscriptionKind {
     /// All workspaces as a single Pango-markup widget.
@@ -40,6 +56,9 @@ pub struct Subscriber {
 pub struct IpcState {
     path: PathBuf,
     last_json: String,
+    /// Full state key including visibility so per-workspace and per-output
+    /// subscribers are notified even when `workspace_json` is unchanged.
+    last_state_key: String,
     /// Connected subscribers that receive workspace JSON on every change.
     pub subscribers: Arc<Mutex<Vec<Subscriber>>>,
 }
@@ -54,26 +73,57 @@ impl std::fmt::Debug for IpcState {
     }
 }
 
+fn workspace_state_key(workspaces: &WorkspaceManager) -> String {
+    let mut key = format!("f={};", workspaces.focused_workspace.0);
+    for ws in &workspaces.workspaces {
+        let vis = ws.active_output.map_or(0u64, |o| o.0 + 1);
+        let has_windows = ws
+            .root
+            .all_frame_ids()
+            .iter()
+            .any(|fid| ws.root.find_frame(*fid).is_some_and(|f| !f.is_empty()));
+        key.push_str(&format!(
+            "{}:{}:{}:{};",
+            ws.name,
+            ws.preferred_output.first().map(String::as_str).unwrap_or(""),
+            vis,
+            u8::from(has_windows)
+        ));
+    }
+    key
+}
+
 impl IpcState {
     pub fn new() -> Self {
         Self {
             path: ipc_path(),
             last_json: String::new(),
+            last_state_key: String::new(),
             subscribers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Write workspace state if changed. Also notifies subscribers.
+    /// Write workspace state if changed. Also notifies subscribers without ever
+    /// blocking the main WM event loop.
     pub fn update(&mut self, workspaces: &WorkspaceManager, appearance: &AppearanceConfig) {
         let all_json = workspace_json(workspaces, appearance);
-        let changed = all_json != self.last_json;
-        if !changed {
+        let state_key = workspace_state_key(workspaces);
+        let json_changed = all_json != self.last_json;
+        let state_changed = state_key != self.last_state_key;
+        if !json_changed && !state_changed {
             return;
         }
-        self.last_json = all_json.clone();
-        let _ = std::fs::write(&self.path, format!("{all_json}\n"));
+        self.last_state_key = state_key;
+        if json_changed {
+            self.last_json = all_json.clone();
+            let tmp = self.path.with_extension("tmp");
+            if std::fs::write(&tmp, format!("{all_json}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
 
-        // Notify subscribers, removing any with broken connections.
+        // Notify subscribers, removing any with broken or stalled connections.
+        // Streams are non-blocking so a wedged reader can never freeze River.
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain_mut(|sub| {
             let json = match &sub.kind {
@@ -89,7 +139,13 @@ impl IpcState {
             }
             sub.last_json = json.clone();
             let line = format!("{json}\n");
-            sub.stream.write_all(line.as_bytes()).is_ok()
+            match sub.stream.write_all(line.as_bytes()) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::debug!("Dropping IPC subscriber after write error: {e}");
+                    false
+                }
+            }
         });
     }
 }
@@ -125,12 +181,19 @@ pub fn single_workspace_json(workspaces: &WorkspaceManager, name: &str) -> Strin
             .map(|s| s.as_str())
             .unwrap_or("?");
 
-        return format!(
-            r#"{{"text": "{name}", "tooltip": "{name} on {output}", "class": "{cls}"}}"#
-        );
+        return serde_json::json!({
+            "text": name,
+            "tooltip": format!("{name} on {output}"),
+            "class": cls,
+        })
+        .to_string();
     }
     // Workspace not found
-    format!(r#"{{"text": "{name}", "class": "empty"}}"#)
+    serde_json::json!({
+        "text": name,
+        "class": "empty",
+    })
+    .to_string()
 }
 
 /// Generate waybar JSON for all workspaces on a specific output.
@@ -194,36 +257,43 @@ pub fn output_workspaces_json(
             focused_name = ws.name.clone();
         }
 
+        let escaped = escape_pango(&ws.name);
         let ws_text = if is_focused {
             format!(
-                "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {} </b></span>",
-                ws.name
+                "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {escaped} </b></span>",
             )
         } else if is_visible {
-            format!("<span alpha='85%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='85%' color='{color}'>{escaped}</span>")
         } else if has_windows {
-            format!("<span alpha='60%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='60%' color='{color}'>{escaped}</span>")
         } else {
-            format!("<span alpha='35%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='35%' color='{color}'>{escaped}</span>")
         };
         parts.push(ws_text);
     }
 
     if parts.is_empty() {
-        return format!(
-            r#"{{"text": "", "tooltip": "No workspaces on {output_name}", "class": "empty"}}"#
-        );
+        return serde_json::json!({
+            "text": "",
+            "tooltip": format!("No workspaces on {output_name}"),
+            "class": "empty",
+        })
+        .to_string();
     }
 
     let text = parts.join("  ");
-    let text = text.replace('"', "&quot;");
     let cls = if focused_name.is_empty() {
         "visible"
     } else {
         "focused"
     };
 
-    format!(r#"{{"text": "{text}", "tooltip": "{output_name}: {focused_name}", "class": "{cls}"}}"#)
+    serde_json::json!({
+        "text": text,
+        "tooltip": format!("{output_name}: {focused_name}"),
+        "class": cls,
+    })
+    .to_string()
 }
 
 /// Fallback monitor colors if none configured.
@@ -278,15 +348,15 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
                 .iter()
                 .any(|fid| ws.root.find_frame(*fid).is_some_and(|f| !f.is_empty()));
 
+            let escaped = escape_pango(&ws.name);
             let ws_text = if is_focused {
                 format!(
-                    "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {} </b></span>",
-                    ws.name
+                    "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {escaped} </b></span>",
                 )
             } else if has_windows {
-                format!("<span alpha='70%' color='{color}'>{}</span>", ws.name)
+                format!("<span alpha='70%' color='{color}'>{escaped}</span>")
             } else {
-                format!("<span alpha='35%' color='{color}'>{}</span>", ws.name)
+                format!("<span alpha='35%' color='{color}'>{escaped}</span>")
             };
 
             let marker = if is_focused {
@@ -297,7 +367,7 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
                 format!("<span alpha='35%' color='{color}'>· </span>")
             };
 
-            parts.push(format!("{marker} {ws_text}"));
+            parts.push(format!("{marker}{ws_text}"));
         }
 
         let group_text = parts.join("  ");
@@ -311,8 +381,10 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
         .map(|ws| ws.name.as_str())
         .unwrap_or("");
 
-    // Escape for JSON
-    let text = text.replace('"', "&quot;");
-
-    format!(r#"{{"text": "{text}", "tooltip": "Focused: {focused_name}", "class": "workspaces"}}"#)
+    serde_json::json!({
+        "text": text,
+        "tooltip": format!("Focused: {focused_name}"),
+        "class": "workspaces",
+    })
+    .to_string()
 }

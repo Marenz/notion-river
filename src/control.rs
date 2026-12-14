@@ -69,12 +69,12 @@ pub struct Snapshot {
     pub workspaces: Vec<WorkspaceInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ControlState {
     pub path: PathBuf,
     pub pending: Arc<Mutex<Vec<ControlRequest>>>,
     pub snapshot: Arc<Mutex<Snapshot>>,
-    /// Write end of a self-pipe. Written to when a command arrives,
+    /// Read end of a self-pipe. Written to when a mutating command arrives,
     /// read by the main loop to trigger manage_dirty.
     pub notify_fd: std::os::fd::RawFd,
 }
@@ -87,15 +87,14 @@ impl ControlState {
         let pending = Arc::new(Mutex::new(Vec::new()));
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
 
-        // Self-pipe for signaling the main event loop
+        // Self-pipe for signaling the main event loop: O_CLOEXEC prevents child
+        // processes from inheriting internal FDs; O_NONBLOCK prevents deadlocks.
         let mut fds = [0i32; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
         let read_fd = fds[0];
         let write_fd = fds[1];
-        // Make read end non-blocking
-        unsafe { libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK) };
 
         let pending_thread = Arc::clone(&pending);
         let snapshot_thread = Arc::clone(&snapshot);
@@ -110,15 +109,16 @@ impl ControlState {
                         continue;
                     }
                 };
-                handle_client(
+                let should_notify = handle_client(
                     stream,
                     &pending_thread,
                     &snapshot_thread,
                     &subscribers_thread,
                     write_fd,
                 );
-                // Signal the main loop to trigger a manage cycle
-                unsafe { libc::write(write_fd, b"x".as_ptr() as _, 1) };
+                if should_notify {
+                    unsafe { libc::write(write_fd, b"x".as_ptr() as _, 1) };
+                }
             }
         });
 
@@ -130,10 +130,15 @@ impl ControlState {
         })
     }
 
-    /// Drain the notification pipe (call after checking for pending requests).
+    /// Drain the notification pipe completely (call after checking for pending requests).
     pub fn drain_notify(&self) {
         let mut buf = [0u8; 64];
-        unsafe { libc::read(self.notify_fd, buf.as_mut_ptr() as _, buf.len()) };
+        loop {
+            let n = unsafe { libc::read(self.notify_fd, buf.as_mut_ptr() as _, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
     }
 
     pub fn take_pending(&self) -> Vec<ControlRequest> {
@@ -168,44 +173,62 @@ fn bind_listener(path: &std::path::Path) -> std::io::Result<UnixListener> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    UnixListener::bind(path)
+    let listener = UnixListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(listener)
 }
 
 impl Drop for ControlState {
     fn drop(&mut self) {
+        unsafe { libc::close(self.notify_fd) };
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
+/// Maximum size of a single control socket command (guards against OOM).
+const MAX_CONTROL_CMD_BYTES: u64 = 64 * 1024;
+
+/// Handle one control socket client. Returns `true` if a `ControlRequest` was
+/// queued and the main event loop needs to be woken up.
 fn handle_client(
     stream: UnixStream,
     pending: &Arc<Mutex<Vec<ControlRequest>>>,
     snapshot: &Arc<Mutex<Snapshot>>,
     subscribers: &Arc<Mutex<Vec<Subscriber>>>,
     notify_fd: std::os::fd::RawFd,
-) {
+) -> bool {
     // Try line-based read first (for subscribe-workspaces), fall back to
     // read-to-EOF for legacy clients that shutdown(Write) before we read.
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
 
-    let mut reader = BufReader::new(stream);
     let mut buf = String::new();
-    match reader.read_line(&mut buf) {
-        Ok(0) => {
-            let _ = reader.get_mut().write_all(b"ERR empty\n");
-            return;
+    let stream = {
+        let mut reader = BufReader::new(stream.take(MAX_CONTROL_CMD_BYTES));
+        match reader.read_line(&mut buf) {
+            Ok(0) => {
+                let mut stream = reader.into_inner().into_inner();
+                let _ = stream.write_all(b"ERR empty\n");
+                return false;
+            }
+            Ok(_) => {} // Got a line
+            Err(_) => {
+                // Timeout or error — legacy client that shuts down write end.
+                let _ = reader.read_to_string(&mut buf);
+            }
         }
-        Ok(_) => {} // Got a line
-        Err(_) => {
-            // Timeout or error — legacy client that shuts down write end.
-            let _ = reader.read_to_string(&mut buf);
-        }
-    }
+        reader.into_inner().into_inner()
+    };
 
     let line = buf.trim().to_string();
     if line.is_empty() {
-        let _ = reader.get_mut().write_all(b"ERR empty\n");
-        return;
+        let mut stream = stream;
+        let _ = stream.write_all(b"ERR empty\n");
+        return false;
     }
 
     let mut parts = line.split_whitespace();
@@ -216,14 +239,14 @@ fn handle_client(
         || cmd == "subscribe-workspace"
         || cmd == "subscribe-output"
     {
-        let mut stream = reader.into_inner();
+        let mut stream = stream;
         let _ = stream.set_read_timeout(None);
 
         let kind = if cmd == "subscribe-output" {
             let output_name = parts.collect::<Vec<_>>().join(" ");
             if output_name.is_empty() {
                 let _ = stream.write_all(b"ERR missing output name\n");
-                return;
+                return false;
             }
             // Send initial state for this output's workspaces.
             let snap = snapshot.lock().expect("control snapshot poisoned").clone();
@@ -232,20 +255,20 @@ fn handle_client(
                 .write_all(format!("{initial}\n").as_bytes())
                 .is_err()
             {
-                return;
+                return false;
             }
             crate::ipc::SubscriptionKind::Output(output_name)
         } else if cmd == "subscribe-workspace" {
             let ws_name = parts.collect::<Vec<_>>().join(" ");
             if ws_name.is_empty() {
                 let _ = stream.write_all(b"ERR missing workspace name\n");
-                return;
+                return false;
             }
             // Send initial state for this workspace.
             let snap = snapshot.lock().expect("control snapshot poisoned").clone();
             let initial = single_ws_json_from_snapshot(&snap, &ws_name);
             if stream.write_all(format!("{initial}\n").as_bytes()).is_err() {
-                return;
+                return false;
             }
             crate::ipc::SubscriptionKind::SingleWorkspace(ws_name)
         } else {
@@ -257,22 +280,28 @@ fn handle_client(
             if let Ok(current) = std::fs::read_to_string(&ipc_path)
                 && stream.write_all(current.as_bytes()).is_err()
             {
-                return;
+                return false;
             }
             crate::ipc::SubscriptionKind::AllWorkspaces
         };
 
+        // Switch subscriber stream to non-blocking so main-thread IPC updates
+        // can never stall the Wayland event loop on a wedged consumer.
+        if let Err(e) = stream.set_nonblocking(true) {
+            log::warn!("Failed to set subscriber stream non-blocking: {e}");
+            return false;
+        }
         subscribers.lock().unwrap().push(Subscriber {
             stream,
             kind,
             last_json: String::new(),
         });
         log::info!("New workspace subscriber connected");
-        return;
+        return false;
     }
 
-    // All other commands: extract stream for response writing.
-    let mut stream = reader.into_inner();
+    // All other commands: write response directly on the stream.
+    let mut stream = stream;
     let _ = stream.set_read_timeout(None);
 
     match cmd {
@@ -287,6 +316,7 @@ fn handle_client(
                     let _ = stream.write_all(b"ERR serialize\n");
                 }
             }
+            false
         }
         "list-workspaces" => {
             let snap = snapshot.lock().expect("control snapshot poisoned").clone();
@@ -299,11 +329,12 @@ fn handle_client(
                     let _ = stream.write_all(b"ERR serialize\n");
                 }
             }
+            false
         }
         "focus-window" => {
             let Some(id_str) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing id\n");
-                return;
+                return false;
             };
             match id_str.parse::<u64>() {
                 Ok(id) => {
@@ -312,40 +343,44 @@ fn handle_client(
                         .expect("control pending poisoned")
                         .push(ControlRequest::FocusWindow(id));
                     let _ = stream.write_all(b"OK\n");
+                    true
                 }
                 Err(_) => {
                     let _ = stream.write_all(b"ERR bad id\n");
+                    false
                 }
             }
         }
         "focus-window-by-identifier" => {
             let Some(identifier) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing identifier\n");
-                return;
+                return false;
             };
             pending
                 .lock()
                 .expect("control pending poisoned")
                 .push(ControlRequest::FocusWindowByIdentifier(identifier.to_string()));
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "switch-workspace" => {
             let name = parts.collect::<Vec<_>>().join(" ");
             if name.is_empty() {
                 let _ = stream.write_all(b"ERR missing name\n");
-                return;
+                return false;
             }
             pending
                 .lock()
                 .expect("control pending poisoned")
                 .push(ControlRequest::SwitchWorkspace(name));
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "move-workspace" => {
             let args = parts.collect::<Vec<_>>();
             let Some((output, names)) = args.split_last() else {
                 let _ = stream.write_all(b"ERR usage: move-workspace [workspace] <output>\n");
-                return;
+                return false;
             };
             let name = (!names.is_empty()).then(|| names.join(" "));
             let (reply, response) = std::sync::mpsc::channel();
@@ -364,37 +399,40 @@ fn handle_client(
                 Err(_) => "ERR workspace move timed out\n".to_owned(),
             };
             let _ = stream.write_all(message.as_bytes());
+            false
         }
         "bind" => {
             // Usage: bind <app_id> <workspace> <frame_index> [WxH]
             let Some(app_id) = parts.next() else {
                 let _ =
                     stream.write_all(b"ERR usage: bind <app_id> <workspace> <frame_index> [WxH]\n");
-                return;
+                return false;
             };
             let Some(workspace) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing workspace\n");
-                return;
+                return false;
             };
             let Some(frame_str) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing frame_index\n");
-                return;
+                return false;
             };
             let frame_index = match frame_str.parse::<usize>() {
                 Ok(i) => i,
                 Err(_) => {
                     let _ = stream.write_all(b"ERR bad frame_index\n");
-                    return;
+                    return false;
                 }
             };
-            let dimensions = parts.next().and_then(|d| {
-                let p: Vec<&str> = d.split('x').collect();
-                if p.len() == 2 {
-                    Some((p[0].parse::<i32>().ok()?, p[1].parse::<i32>().ok()?))
-                } else {
-                    None
-                }
-            });
+            let dimensions = match parts.next() {
+                None => None,
+                Some(d) => match parse_positive_dimensions(d) {
+                    Ok(dims) => Some(dims),
+                    Err(err) => {
+                        let _ = stream.write_all(format!("ERR {err}\n").as_bytes());
+                        return false;
+                    }
+                },
+            };
             pending
                 .lock()
                 .expect("control pending poisoned")
@@ -405,42 +443,39 @@ fn handle_client(
                     dimensions,
                 });
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "unbind" => {
             let Some(app_id) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing app_id\n");
-                return;
+                return false;
             };
             pending
                 .lock()
                 .expect("control pending poisoned")
                 .push(ControlRequest::Unbind(app_id.to_string()));
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "set-fixed-dimensions" => {
             // Usage: set-fixed-dimensions <app_id> <width>x<height>
             // Or:    set-fixed-dimensions <app_id> clear
             let Some(app_id) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing app_id\n");
-                return;
+                return false;
             };
             let Some(dims_str) = parts.next() else {
                 let _ = stream.write_all(b"ERR missing dimensions (WxH or 'clear')\n");
-                return;
+                return false;
             };
             let dims = if dims_str == "clear" {
                 None
             } else {
-                let parts: Vec<&str> = dims_str.split('x').collect();
-                if parts.len() != 2 {
-                    let _ = stream.write_all(b"ERR bad format, use WxH\n");
-                    return;
-                }
-                match (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
-                    (Ok(w), Ok(h)) => Some((w, h)),
-                    _ => {
-                        let _ = stream.write_all(b"ERR bad dimensions\n");
-                        return;
+                match parse_positive_dimensions(dims_str) {
+                    Ok(dims) => Some(dims),
+                    Err(err) => {
+                        let _ = stream.write_all(format!("ERR {err}\n").as_bytes());
+                        return false;
                     }
                 }
             };
@@ -449,6 +484,7 @@ fn handle_client(
                 .expect("control pending poisoned")
                 .push(ControlRequest::SetFixedDimensions(app_id.to_string(), dims));
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "save-monitors" => {
             pending
@@ -456,6 +492,7 @@ fn handle_client(
                 .expect("control pending poisoned")
                 .push(ControlRequest::SaveMonitors);
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "forget-monitors" => {
             pending
@@ -463,6 +500,7 @@ fn handle_client(
                 .expect("control pending poisoned")
                 .push(ControlRequest::ForgetMonitors);
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "toggle-floating-split" => {
             pending
@@ -470,13 +508,14 @@ fn handle_client(
                 .expect("control pending poisoned")
                 .push(ControlRequest::ToggleFloatingSplit);
             let _ = stream.write_all(b"OK\n");
+            true
         }
         "set-log-level" => {
             // Usage: set-log-level <level>
             // Levels: error, warn, info, debug, trace
             let Some(level_str) = parts.next() else {
                 let _ = stream.write_all(b"ERR usage: set-log-level <error|warn|info|debug|trace>\n");
-                return;
+                return false;
             };
             match level_str.to_lowercase().as_str() {
                 "error" => log::set_max_level(log::LevelFilter::Error),
@@ -486,20 +525,37 @@ fn handle_client(
                 "trace" => log::set_max_level(log::LevelFilter::Trace),
                 _ => {
                     let _ = stream.write_all(b"ERR unknown level, use: error|warn|info|debug|trace\n");
-                    return;
+                    return false;
                 }
             }
             log::info!("Log level changed to {}", level_str.to_lowercase());
             let _ = stream.write_all(format!("OK {}\n", level_str.to_lowercase()).as_bytes());
+            false
         }
         "get-log-level" => {
             let level = log::max_level();
             let _ = stream.write_all(format!("{level}\n").as_bytes());
+            false
         }
         _ => {
             let _ = stream.write_all(b"ERR unknown\n");
+            false
         }
     }
+}
+
+fn parse_positive_dimensions(spec: &str) -> Result<(i32, i32), &'static str> {
+    let parts: Vec<&str> = spec.split('x').collect();
+    if parts.len() != 2 {
+        return Err("bad format, use WxH");
+    }
+    let (Ok(w), Ok(h)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) else {
+        return Err("bad dimensions");
+    };
+    if w <= 0 || h <= 0 {
+        return Err("dimensions must be positive");
+    }
+    Ok((w, h))
 }
 
 /// Generate waybar JSON for a single workspace from the control snapshot.
@@ -541,35 +597,42 @@ fn output_ws_json_from_snapshot(snap: &Snapshot, output_name: &str) -> String {
         if ws.focused {
             focused_name = ws.name.clone();
         }
+        let escaped = crate::ipc::escape_pango(&ws.name);
         let ws_text = if ws.focused {
             format!(
-                "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {} </b></span>",
-                ws.name
+                "<span color='{color}' background='{focused_bg}' bgalpha='80%'><b> {escaped} </b></span>",
             )
         } else if ws.visible {
-            format!("<span alpha='85%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='85%' color='{color}'>{escaped}</span>")
         } else if ws.has_windows {
-            format!("<span alpha='60%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='60%' color='{color}'>{escaped}</span>")
         } else {
-            format!("<span alpha='35%' color='{color}'>{}</span>", ws.name)
+            format!("<span alpha='35%' color='{color}'>{escaped}</span>")
         };
         parts.push(ws_text);
     }
 
-    // Also include workspaces whose preferred_output matches but aren't currently visible
-    // The snapshot's output field reflects active_output, not preferred_output.
-    // We handle this in the streaming updates via ipc.rs which has full workspace data.
-
     if parts.is_empty() {
-        return format!(
-            r#"{{"text": "", "tooltip": "No workspaces on {output_name}", "class": "empty"}}"#
-        );
+        return serde_json::json!({
+            "text": "",
+            "tooltip": format!("No workspaces on {output_name}"),
+            "class": "empty",
+        })
+        .to_string();
     }
 
-    let text = parts.join("  ").replace('"', "&quot;");
-    format!(
-        r#"{{"text": "{text}", "tooltip": "{output_name}: {focused_name}", "class": "workspaces"}}"#
-    )
+    let text = parts.join("  ");
+    let cls = if focused_name.is_empty() {
+        "visible"
+    } else {
+        "focused"
+    };
+    serde_json::json!({
+        "text": text,
+        "tooltip": format!("{output_name}: {focused_name}"),
+        "class": cls,
+    })
+    .to_string()
 }
 
 fn single_ws_json_from_snapshot(snap: &Snapshot, name: &str) -> String {
@@ -581,21 +644,35 @@ fn single_ws_json_from_snapshot(snap: &Snapshot, name: &str) -> String {
             "focused"
         } else if ws.visible {
             "visible"
-        } else {
+        } else if ws.has_windows {
             "hidden"
+        } else {
+            "empty"
         };
-        let output = ws.output.as_deref().unwrap_or("?");
-        return format!(
-            r#"{{"text": "{name}", "tooltip": "{name} on {output}", "class": "{cls}"}}"#
-        );
+        let output = ws
+            .preferred_output
+            .as_deref()
+            .or(ws.output.as_deref())
+            .unwrap_or("?");
+        return serde_json::json!({
+            "text": name,
+            "tooltip": format!("{name} on {output}"),
+            "class": cls,
+        })
+        .to_string();
     }
-    format!(r#"{{"text": "{name}", "class": "empty"}}"#)
+    serde_json::json!({
+        "text": name,
+        "class": "empty",
+    })
+    .to_string()
 }
 
 pub fn build_snapshot(wm: &crate::wm::WindowManager) -> Snapshot {
     let mut windows = Vec::new();
     let focused_ws = wm.workspaces.focused_workspace;
     let focused_frame = wm.workspaces.workspaces[focused_ws.0].focused_frame;
+    let focused_floating = wm.focused_floating;
     let gap = wm.config.general.gap as i32;
 
     // Map window id -> stable River identifier (used by rofi's ext-foreign-
@@ -605,6 +682,8 @@ pub fn build_snapshot(wm: &crate::wm::WindowManager) -> Snapshot {
         .iter()
         .filter_map(|w| w.identifier.clone().map(|id| (w.id, id)))
         .collect();
+
+    let mut seen_ids = std::collections::HashSet::new();
 
     for ws in &wm.workspaces.workspaces {
         let ws_name = ws.name.clone();
@@ -628,6 +707,7 @@ pub fn build_snapshot(wm: &crate::wm::WindowManager) -> Snapshot {
             if let Some(frame) = ws.root.find_frame(frame_id) {
                 let rect = frame_rects.get(&frame_id);
                 for win in &frame.windows {
+                    seen_ids.insert(win.window_id);
                     windows.push(WindowInfo {
                         id: win.window_id,
                         workspace: ws_name.clone(),
@@ -635,7 +715,8 @@ pub fn build_snapshot(wm: &crate::wm::WindowManager) -> Snapshot {
                         title: win.title.clone(),
                         app_id: win.app_id.clone(),
                         identifier: identifiers.get(&win.window_id).cloned(),
-                        focused: ws.id == focused_ws
+                        focused: focused_floating.is_none()
+                            && ws.id == focused_ws
                             && frame_id == focused_frame
                             && frame
                                 .active_window()
@@ -648,6 +729,36 @@ pub fn build_snapshot(wm: &crate::wm::WindowManager) -> Snapshot {
                 }
             }
         }
+    }
+
+    // Include floating windows (which live outside frame.windows).
+    for win in &wm.windows {
+        if win.closed || !win.floating || seen_ids.contains(&win.id) {
+            continue;
+        }
+        let ws_name = win
+            .frame_id
+            .and_then(|fid| {
+                wm.workspaces
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.root.find_frame(fid).is_some())
+                    .map(|ws| ws.name.clone())
+            })
+            .unwrap_or_else(|| "float".to_string());
+        windows.push(WindowInfo {
+            id: win.id,
+            workspace: ws_name,
+            frame_id: win.frame_id.map_or(0, |fid| fid.0),
+            title: win.title.clone(),
+            app_id: win.app_id.clone(),
+            identifier: win.identifier.clone(),
+            focused: focused_floating == Some(win.id),
+            x: win.float_x,
+            y: win.float_y,
+            width: win.width,
+            height: win.height,
+        });
     }
 
     let workspaces = wm
@@ -742,5 +853,15 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
         drop(listener);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn parse_positive_dimensions_rejects_non_positive_and_malformed() {
+        assert_eq!(parse_positive_dimensions("1920x1080"), Ok((1920, 1080)));
+        assert!(parse_positive_dimensions("0x1080").is_err());
+        assert!(parse_positive_dimensions("-100x200").is_err());
+        assert!(parse_positive_dimensions("1920x-1").is_err());
+        assert!(parse_positive_dimensions("1920*1080").is_err());
+        assert!(parse_positive_dimensions("abc").is_err());
     }
 }
