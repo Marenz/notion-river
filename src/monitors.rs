@@ -67,7 +67,8 @@ pub const FLAP_COOLDOWN: Duration = Duration::from_secs(30);
 
 fn store_path() -> PathBuf {
     let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.config"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("notion-river");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(FILE)
@@ -148,9 +149,13 @@ pub struct ModeLive {
     pub preferred: bool,
 }
 
+/// Tolerance for comparing monitor scale factors, covering wl_fixed 24.8
+/// quantization (`1/256 ≈ 0.0039`).
+const SCALE_EQ_EPSILON: f64 = 0.005;
+
 /// Per-head saved configuration. Refresh is intentionally absent from the
 /// stored format: it's a hint, not a constraint.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedHead {
     pub mode_w: i32,
     pub mode_h: i32,
@@ -159,6 +164,18 @@ pub struct SavedHead {
     pub scale: f64,
     pub transform: i32,
     pub enabled: bool,
+}
+
+impl PartialEq for SavedHead {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode_w == other.mode_w
+            && self.mode_h == other.mode_h
+            && self.position_x == other.position_x
+            && self.position_y == other.position_y
+            && (self.scale - other.scale).abs() < SCALE_EQ_EPSILON
+            && self.transform == other.transform
+            && self.enabled == other.enabled
+    }
 }
 
 /// Set of saved profiles, on disk as a JSON map keyed by `SetKey`.
@@ -185,10 +202,11 @@ impl Profiles {
         let tmp = path.with_extension("json.tmp");
         match serde_json::to_string_pretty(self) {
             Ok(json) => {
-                if std::fs::write(&tmp, &json).is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                } else {
-                    log::warn!("Failed to write {FILE} tmp file");
+                if let Err(e) = std::fs::write(&tmp, &json) {
+                    log::warn!("Failed to write {FILE} tmp file: {e}");
+                } else if let Err(e) = std::fs::rename(&tmp, &path) {
+                    log::warn!("Failed to rename {FILE} tmp file: {e}");
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
             Err(e) => log::warn!("Failed to serialize {FILE}: {e}"),
@@ -228,10 +246,11 @@ pub struct Monitors {
     pub last_set_key: Option<SetKey>,
     /// Also detect unplug/replug coalesced into a single Done with the same EDIDs.
     pub head_membership_changed: bool,
-    /// If `Some(key)`, we issued an apply for this set key and are waiting
-    /// for the compositor to ack it. The next `Done` for this set key will
-    /// be treated as confirmation, not as a user edit.
-    pub pending_self_apply: Option<SetKey>,
+    /// If `Some((key, issued_at))`, we issued an apply for this set key and are
+    /// waiting for the compositor to ack it. The next `Done` for this set key
+    /// within [`SELF_APPLY_ACK_TTL`] will be treated as confirmation rather
+    /// than a new reappearance or user edit.
+    pub pending_self_apply: Option<(SetKey, Instant)>,
     /// A divergence we intend to act on once the topology settles. Set when a
     /// `Done` event reports a set that diverges from its saved profile; the
     /// `deadline` is pushed forward on every subsequent topology change. The
@@ -385,6 +404,25 @@ impl Monitors {
         self.retry_after.retain(|k, _| k == live_set_key);
     }
 
+    /// Check whether `pending_self_apply` matches `set_key` and has not
+    /// expired, clearing it in either case when expired or matched.
+    pub fn take_pending_self_apply(&mut self, set_key: &str, now: Instant) -> bool {
+        const SELF_APPLY_ACK_TTL: Duration = Duration::from_secs(5);
+        match self.pending_self_apply.as_ref() {
+            Some((key, issued_at))
+                if key == set_key && now.duration_since(*issued_at) < SELF_APPLY_ACK_TTL =>
+            {
+                self.pending_self_apply = None;
+                true
+            }
+            Some((_, issued_at)) if now.duration_since(*issued_at) >= SELF_APPLY_ACK_TTL => {
+                self.pending_self_apply = None;
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Record a (re)appearance of `set_key` and update flap state. Returns
     /// `true` if the set is (now) quarantined and must not be applied to.
     ///
@@ -395,16 +433,17 @@ impl Monitors {
     /// every subsequent reappearance and lifts only after [`FLAP_COOLDOWN`] of
     /// quiet (see [`Monitors::flap_quarantined`]).
     pub fn note_set_appearance(&mut self, set_key: &str, now: Instant) -> bool {
+        // Lift any expired quarantine before counting this appearance so a
+        // set that stayed quiet past FLAP_COOLDOWN isn't trapped forever.
+        let already = self.flap_quarantined(set_key, now);
+
         let history = self.flap_history.entry(set_key.to_owned()).or_default();
         history.retain(|t| now.duration_since(*t) < FLAP_WINDOW);
         history.push(now);
         let count = history.len() as u32;
 
-        // While a set is already quarantined, any reappearance during cooldown
-        // means it is still unstable: refresh the deadline. This holds even if
-        // the windowed count has dipped below the threshold (e.g. COOLDOWN
-        // outlasts FLAP_WINDOW), so a slow but persistent flap can't sneak out.
-        let already = self.flap_quarantine.contains_key(set_key);
+        // While a set is still actively quarantined, any reappearance during
+        // cooldown means it is still unstable: refresh the deadline.
         if count > FLAP_THRESHOLD || already {
             self.flap_quarantine
                 .insert(set_key.to_owned(), now + FLAP_COOLDOWN);
@@ -503,10 +542,32 @@ pub fn snapshot(
 /// `mode_ids` list and a known current/target mode). The apply path needs a
 /// mode proxy to call `set_mode`; if modes haven't arrived yet, handing the
 /// compositor an underspecified config during a hotplug/resume tends to fail.
-/// Disabled heads impose no requirement.
+/// Disabled heads impose no requirement unless `target` intends to enable them.
+#[allow(dead_code)]
 pub fn heads_have_apply_modes(heads: &HashMap<u64, HeadLive>) -> bool {
     heads.values().filter(|h| h.enabled).all(|h| {
         !h.mode_ids.is_empty() && (h.current_mode_id.is_some() || (h.mode_w > 0 && h.mode_h > 0))
+    })
+}
+
+/// Like [`heads_have_apply_modes`], but also requires any currently-disabled
+/// head that `target` wants to enable to have advertised its modes.
+pub fn heads_have_apply_modes_for_target(
+    heads: &HashMap<u64, HeadLive>,
+    target: &HashMap<String, SavedHead>,
+) -> bool {
+    heads.values().all(|h| {
+        let target_enables = monitor_key(h.name.as_deref(), h.description.as_deref())
+            .and_then(|k| target.get(&k))
+            .is_some_and(|saved| saved.enabled);
+        if target_enables {
+            !h.mode_ids.is_empty()
+        } else if h.enabled {
+            !h.mode_ids.is_empty()
+                && (h.current_mode_id.is_some() || (h.mode_w > 0 && h.mode_h > 0))
+        } else {
+            true
+        }
     })
 }
 
@@ -837,5 +898,68 @@ mod tests {
         heads.insert(1, h);
         // A disabled head with no modes does not block readiness.
         assert!(heads_have_apply_modes(&heads));
+    }
+
+    #[test]
+    fn apply_modes_ready_for_target_requires_modes_when_enabling_disabled_head() {
+        let mut heads = HashMap::new();
+        let mut h = live("eDP-1", "Sharp", 1920, 1200, 0, 0);
+        h.enabled = false;
+        h.mode_ids.clear();
+        heads.insert(1, h);
+
+        let mut target = HashMap::new();
+        target.insert(
+            "Sharp".into(),
+            SavedHead {
+                mode_w: 1920,
+                mode_h: 1200,
+                position_x: 0,
+                position_y: 0,
+                scale: 1.0,
+                transform: 0,
+                enabled: true,
+            },
+        );
+        // Target wants to enable the currently-disabled head, so empty modes must defer.
+        assert!(!heads_have_apply_modes_for_target(&heads, &target));
+
+        heads.get_mut(&1).unwrap().mode_ids.push(10);
+        assert!(heads_have_apply_modes_for_target(&heads, &target));
+    }
+
+    #[test]
+    fn flap_quarantine_expires_before_next_appearance() {
+        let mut mons = Monitors::default();
+        let now = Instant::now();
+        for _ in 0..=FLAP_THRESHOLD {
+            assert!(mons.note_set_appearance("k", now) || !mons.flap_quarantined("k", now));
+        }
+        assert!(mons.flap_quarantined("k", now));
+
+        // After the full cooldown has elapsed, a fresh reconnect must lift the
+        // old quarantine instead of refreshing it forever.
+        let much_later = now + FLAP_COOLDOWN + Duration::from_secs(1);
+        assert!(!mons.note_set_appearance("k", much_later));
+        assert!(!mons.flap_quarantined("k", much_later));
+    }
+
+    #[test]
+    fn saved_head_scale_equality_tolerates_wl_fixed_quantization() {
+        let a = SavedHead {
+            mode_w: 3840,
+            mode_h: 2160,
+            position_x: 0,
+            position_y: 0,
+            scale: 1.2,
+            transform: 0,
+            enabled: true,
+        };
+        let mut b = a.clone();
+        b.scale = 307.0 / 256.0; // 1.19921875 (wl_fixed 24.8 nearest to 1.2)
+        assert_eq!(a, b);
+
+        b.scale = 1.25;
+        assert_ne!(a, b);
     }
 }

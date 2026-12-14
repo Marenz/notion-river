@@ -59,7 +59,10 @@ impl AppData {
     /// path: do not apply, do not save. The user can then configure the
     /// layout via wdisplays and run `notion-ctl save-monitors`.
     pub fn flush_forget_monitors_request(&mut self) {
-        let Some(set_key) = self.monitors.last_set_key.clone() else {
+        let set_key = crate::monitors::snapshot(&self.monitors.heads, &self.monitors.modes)
+            .map(|(k, _)| k)
+            .or_else(|| self.monitors.last_set_key.clone());
+        let Some(set_key) = set_key else {
             log::warn!("forget-monitors: no current monitor set known yet; ignored");
             return;
         };
@@ -86,10 +89,10 @@ impl AppData {
         if self.monitors.apply_in_flight {
             return Err("output config already in flight");
         }
-        // Don't hand the compositor an underspecified config: every enabled
-        // head must have a usable mode so `set_mode` can be called. During
-        // hotplug/resume the head metadata can arrive before its modes.
-        if !crate::monitors::heads_have_apply_modes(&self.monitors.heads) {
+        // Don't hand the compositor an underspecified config: every head that
+        // is enabled (or will be enabled by `target`) must have advertised its
+        // modes so `set_mode` can be called.
+        if !crate::monitors::heads_have_apply_modes_for_target(&self.monitors.heads, target) {
             return Err("monitor modes not yet available");
         }
 
@@ -134,7 +137,7 @@ impl AppData {
 
             // Pick the wl_output mode for this head: prefer exact match
             // (w+h+refresh, refresh from the live head's current mode), then
-            // fall back to any mode with matching w+h.
+            // fall back to the preferred or highest-refresh mode matching w+h.
             let target_refresh = head_live
                 .current_mode_id
                 .and_then(|m| self.monitors.modes.get(&m))
@@ -156,20 +159,25 @@ impl AppData {
                     }
                 })
                 .or_else(|| {
-                    head_live.mode_ids.iter().find_map(|mid| {
-                        let mode = self.monitors.modes.get(mid)?;
-                        if mode.w == target_head.mode_w && mode.h == target_head.mode_h {
-                            self.output_mode_proxies.get(mid)
-                        } else {
-                            None
-                        }
-                    })
+                    head_live
+                        .mode_ids
+                        .iter()
+                        .filter_map(|mid| {
+                            let mode = self.monitors.modes.get(mid)?;
+                            if mode.w == target_head.mode_w && mode.h == target_head.mode_h {
+                                let proxy = self.output_mode_proxies.get(mid)?;
+                                Some((mode.preferred, mode.refresh_mhz, proxy))
+                            } else {
+                                None
+                            }
+                        })
+                        .max_by_key(|(preferred, refresh, _)| (*preferred, *refresh))
+                        .map(|(_, _, proxy)| proxy)
                 });
 
-            // If the head has modes but none match the saved profile, the
-            // profile is stale for this physical output. Enabling it without a
-            // mode would crash the compositor, so refuse the whole apply.
-            if mode_proxy.is_none() && !head_live.mode_ids.is_empty() {
+            // Never enable a head without an explicit mode proxy — wlroots
+            // aborts if a head is enabled with no mode.
+            if mode_proxy.is_none() {
                 self.monitors.apply_in_flight = false;
                 return Err("saved profile mode not available on live head");
             }
@@ -244,7 +252,12 @@ impl AppData {
             .monitors
             .topology_quiet_for(crate::monitors::SETTLE_DELAY, now)
         {
-            return Some(now + crate::monitors::SETTLE_DELAY);
+            return Some(
+                self.monitors
+                    .last_topology_change
+                    .map(|t| t + crate::monitors::SETTLE_DELAY)
+                    .unwrap_or(now + crate::monitors::SETTLE_DELAY),
+            );
         }
 
         // Confirm the live topology still matches the pending set; if the
@@ -260,7 +273,7 @@ impl AppData {
         }
 
         self.monitors.clear_pending_apply();
-        self.monitors.pending_self_apply = Some(pending.set_key.clone());
+        self.monitors.pending_self_apply = Some((pending.set_key.clone(), now));
         match self.apply_monitor_profile(&pending.target, qh) {
             Ok(()) => {
                 log::info!("Applying saved profile for set '{}'", pending.set_key);
@@ -1372,7 +1385,20 @@ impl Dispatch<WlOutput, u32> for AppData {
                     wm_proxy.manage_dirty();
                 }
             }
-            Event::Mode { width, height, .. } => {
+            Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                use wayland_client::protocol::wl_output::Mode;
+                let is_current = match flags {
+                    wayland_client::WEnum::Value(f) => f.contains(Mode::Current),
+                    wayland_client::WEnum::Unknown(raw) => (raw & Mode::Current.bits()) != 0,
+                };
+                if !is_current {
+                    return;
+                }
                 log::info!("wl_output global {} mode: {width}x{height}", data);
                 if let Some(&oid) = state.wl_output_map.get(data) {
                     if let Some(output) = state.wm.workspaces.output_mut(oid)
@@ -1517,14 +1543,23 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                     return;
                 };
 
-                // When the live set key changes, this is a (re)appearance of a
-                // monitor set: reset retry budgets so a freshly connected set
-                // starts clean, drop any pending apply for the old set, and feed
-                // the flap detector. A set that keeps reappearing on its own
-                // (failing link, flaky dock) gets quarantined so we stop
-                // chasing it — even when each individual apply "succeeds".
                 let is_reappearance = std::mem::take(&mut state.monitors.head_membership_changed)
                     || state.monitors.last_set_key.as_deref() != Some(set_key.as_str());
+
+                // Case 1: we just issued an apply for this set; this Done is
+                // the compositor's ack of our apply. Check this BEFORE feeding
+                // the flap detector so a self-apply that recreates a head
+                // doesn't trip flap quarantine.
+                if state.monitors.take_pending_self_apply(&set_key, now) {
+                    state.monitors.last_set_key = Some(set_key.clone());
+                    log::info!("Acknowledged self-apply for set '{set_key}'");
+                    return;
+                }
+
+                // When the live set key changes or head membership shifts, this
+                // is a (re)appearance of a monitor set: reset retry budgets,
+                // drop any pending apply for the old set, and feed the flap
+                // detector.
                 let quarantined = if is_reappearance {
                     state.monitors.reset_attempts_except(&set_key);
                     if state
@@ -1549,32 +1584,24 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                     return;
                 }
 
-                // Case 1: we just issued an apply for this set; this Done is
-                // the compositor's ack of our apply. Don't treat it as a
-                // user edit, don't overwrite the saved profile.
-                if state.monitors.pending_self_apply.as_deref() == Some(set_key.as_str()) {
-                    state.monitors.pending_self_apply = None;
-                    log::info!("Acknowledged self-apply for set '{set_key}'");
-                    return;
-                }
-
                 // Profiles are reconnect defaults. A settings-only Done on the
-                // same physical heads is not a request to restore or persist.
+                // same physical heads is not a request to restore or persist,
+                // and must also cancel any queued restore so a live edit during
+                // the settle/retry window is never overwritten.
                 if let Some(target) = state.monitors.profiles.get(&set_key).cloned() {
                     if target == snap {
                         // Live already matches saved. Nothing to do; clear any
                         // stale failure bookkeeping and drop a pending apply.
                         state.monitors.clear_failure(&set_key);
                         state.monitors.clear_pending_apply();
-                    } else if !is_reappearance || state.monitors.attempts_exhausted(&set_key) {
+                    } else if !is_reappearance {
+                        state.monitors.clear_pending_apply();
+                    } else if state.monitors.attempts_exhausted(&set_key) {
                         // We tried MAX_APPLY_ATTEMPTS times and the compositor
                         // kept rejecting. Stop looping until the topology
                         // changes again (which resets the counter).
                     } else {
-                        // Diverged: schedule (or refresh) a debounced apply.
-                        // The main loop fires it once the deadline passes and
-                        // the topology is still this set. This avoids racing
-                        // the compositor's own modeset during resume/hotplug.
+                        // Diverged on (re)appearance: schedule a debounced apply.
                         state.monitors.schedule_apply(set_key.clone(), target, now);
                         log::debug!(
                             "Set '{set_key}' diverged from saved profile; scheduling apply after settle"
@@ -1594,6 +1621,14 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
             Event::Finished => {
                 log::info!("Output management: manager finished");
                 state.monitors.manager = None;
+                state.monitors.serial = None;
+                state.monitors.apply_in_flight = false;
+                state.monitors.pending_self_apply = None;
+                state.monitors.clear_pending_apply();
+                state.monitors.heads.clear();
+                state.monitors.modes.clear();
+                state.output_head_proxies.clear();
+                state.output_mode_proxies.clear();
             }
         }
     }
@@ -1647,7 +1682,7 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for AppData {
                     head.transform = t as i32;
                 }
             }
-            Event::Scale { scale } => head.scale_fixed = (scale * 120_000.0) as i32,
+            Event::Scale { scale } => head.scale_fixed = (scale * 120_000.0).round() as i32,
             Event::Finished => {
                 state.monitors.heads.remove(&hid);
                 state.monitors.head_membership_changed = true;
@@ -1729,12 +1764,12 @@ impl Dispatch<ZwlrOutputConfigurationV1, ()> for AppData {
         match event {
             Event::Succeeded => {
                 log::info!("Output config applied successfully");
-                if let Some(key) = state.monitors.pending_self_apply.clone() {
+                if let Some((key, _)) = state.monitors.pending_self_apply.clone() {
                     state.monitors.clear_failure(&key);
                 }
             }
             Event::Failed => {
-                if let Some(key) = state.monitors.pending_self_apply.clone() {
+                if let Some((key, _)) = state.monitors.pending_self_apply.take() {
                     let more = state.monitors.note_apply_failure(&key, now);
                     if more {
                         log::warn!("Output config failed for set '{key}'; will retry");
@@ -1749,21 +1784,18 @@ impl Dispatch<ZwlrOutputConfigurationV1, ()> for AppData {
                 } else {
                     log::warn!("Output config failed");
                 }
-                state.monitors.pending_self_apply = None;
             }
             Event::Cancelled => {
-                // Cancelled means the serial was stale (topology changed under
-                // us). This is expected during hotplug; reschedule cheaply
-                // without burning the retry budget. The next Done re-evaluates.
-                if let Some(key) = state.monitors.pending_self_apply.clone() {
-                    log::info!("Output config cancelled for set '{key}'; topology changed, will re-evaluate");
-                    if let Some(target) = state.monitors.profiles.get(&key).cloned() {
-                        state.monitors.schedule_apply(key, target, now);
-                    }
+                // Cancelled means the serial was stale (topology or settings
+                // changed under us). Let the incoming Done decide whether to
+                // reschedule — never blindly overwrite a concurrent live edit.
+                if let Some((key, _)) = state.monitors.pending_self_apply.take() {
+                    log::info!(
+                        "Output config cancelled for set '{key}'; waiting for next Done to re-evaluate"
+                    );
                 } else {
                     log::info!("Output config cancelled");
                 }
-                state.monitors.pending_self_apply = None;
             }
         }
         proxy.destroy();
