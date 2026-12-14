@@ -72,27 +72,34 @@ impl AppBindings {
     }
 
     pub fn save(&self) {
-        let path = bindings_path();
+        #[cfg(not(test))]
+        self.save_to_path(&bindings_path());
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) {
+        let tmp = path.with_extension("json.tmp");
         match serde_json::to_string_pretty(self) {
             Ok(json) => {
-                if let Err(e) = std::fs::write(&path, json) {
-                    log::error!("Failed to save bindings: {e}");
+                if let Err(e) = std::fs::write(&tmp, &json) {
+                    log::error!("Failed to write bindings tmp file: {e}");
+                } else if let Err(e) = std::fs::rename(&tmp, path) {
+                    log::error!("Failed to rename bindings file: {e}");
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
             Err(e) => log::error!("Failed to serialize bindings: {e}"),
         }
     }
 
-    /// Toggle binding for an app_id on this frame.
-    /// If already bound here, remove. Otherwise add.
+    /// Toggle binding for an app_id on this frame (matching workspace +
+    /// frame_index regardless of `fixed_dimensions` so fixed-size bindings can
+    /// be unbound cleanly).
     pub fn toggle_binding(&mut self, app_id: &str, workspace: &str, frame_index: usize) {
-        let loc = BoundLocation {
-            workspace: workspace.to_string(),
-            frame_index,
-            fixed_dimensions: None,
-        };
         let locations = self.bindings.entry(app_id.to_string()).or_default();
-        if let Some(pos) = locations.iter().position(|l| l == &loc) {
+        if let Some(pos) = locations
+            .iter()
+            .position(|l| l.workspace == workspace && l.frame_index == frame_index)
+        {
             locations.remove(pos);
             log::info!(
                 "Unbound app '{}' from {} frame #{}",
@@ -101,7 +108,11 @@ impl AppBindings {
                 frame_index
             );
         } else {
-            locations.push(loc);
+            locations.push(BoundLocation {
+                workspace: workspace.to_string(),
+                frame_index,
+                fixed_dimensions: None,
+            });
             log::info!(
                 "Bound app '{}' to {} frame #{}",
                 app_id,
@@ -115,13 +126,18 @@ impl AppBindings {
         self.save();
     }
 
-    /// Clear all bindings for an app except the current frame.
-    /// If not bound here yet, binds it exclusively.
+    /// Clear all bindings for an app except the current frame, preserving any
+    /// `fixed_dimensions` already configured on this frame.
     pub fn bind_exclusive(&mut self, app_id: &str, workspace: &str, frame_index: usize) {
+        let existing_dims = self.bindings.get(app_id).and_then(|locs| {
+            locs.iter()
+                .find(|l| l.workspace == workspace && l.frame_index == frame_index)
+                .and_then(|l| l.fixed_dimensions)
+        });
         let loc = BoundLocation {
             workspace: workspace.to_string(),
             frame_index,
-            fixed_dimensions: None,
+            fixed_dimensions: existing_dims,
         };
         self.bindings.insert(app_id.to_string(), vec![loc]);
         log::info!(
@@ -133,23 +149,26 @@ impl AppBindings {
         self.save();
     }
 
-    /// Find the best frame to place a new window with the given app_id.
-    /// Returns (WorkspaceId, FrameId) or None if no binding exists.
-    /// Find locations for an app_id, supporting wildcard prefixes (e.g. "steam_app_*").
+    /// Find locations for an app_id, supporting wildcard prefixes (e.g.
+    /// `"steam_app_*"`). Picks the longest matching prefix deterministically.
+    pub fn locations_for(&self, app_id: &str) -> Option<&Vec<BoundLocation>> {
+        self.find_locations(app_id)
+    }
+
     fn find_locations(&self, app_id: &str) -> Option<&Vec<BoundLocation>> {
         // Exact match first
         if let Some(locs) = self.bindings.get(app_id) {
             return Some(locs);
         }
-        // Wildcard prefix match (e.g. "steam_app_*" matches "steam_app_1086940")
-        for (pattern, locs) in &self.bindings {
-            if let Some(prefix) = pattern.strip_suffix('*')
-                && app_id.starts_with(prefix)
-            {
-                return Some(locs);
-            }
-        }
-        None
+        // Wildcard prefix match: pick longest prefix deterministically.
+        self.bindings
+            .iter()
+            .filter_map(|(pattern, locs)| {
+                let prefix = pattern.strip_suffix('*')?;
+                app_id.starts_with(prefix).then_some((prefix.len(), pattern.as_str(), locs))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+            .map(|(_, _, locs)| locs)
     }
 
     /// Result of find_target: either a placement target, the app is already
@@ -294,5 +313,101 @@ impl AppBindings {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_binding_unbinds_location_with_fixed_dimensions() {
+        let mut ab = AppBindings::default();
+        ab.bindings.insert(
+            "steam_app_123".into(),
+            vec![BoundLocation {
+                workspace: "steam-games".into(),
+                frame_index: 0,
+                fixed_dimensions: Some((1920, 1080)),
+            }],
+        );
+
+        ab.toggle_binding("steam_app_123", "steam-games", 0);
+        assert!(!ab.bindings.contains_key("steam_app_123"));
+    }
+
+    #[test]
+    fn bind_exclusive_preserves_existing_fixed_dimensions() {
+        let mut ab = AppBindings::default();
+        ab.bindings.insert(
+            "game".into(),
+            vec![
+                BoundLocation {
+                    workspace: "main".into(),
+                    frame_index: 0,
+                    fixed_dimensions: None,
+                },
+                BoundLocation {
+                    workspace: "steam-games".into(),
+                    frame_index: 1,
+                    fixed_dimensions: Some((1280, 720)),
+                },
+            ],
+        );
+
+        ab.bind_exclusive("game", "steam-games", 1);
+        let locs = ab.bindings.get("game").unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].workspace, "steam-games");
+        assert_eq!(locs[0].frame_index, 1);
+        assert_eq!(locs[0].fixed_dimensions, Some((1280, 720)));
+    }
+
+    #[test]
+    fn wildcard_matching_picks_longest_prefix_deterministically() {
+        let mut ab = AppBindings::default();
+        ab.bindings.insert(
+            "steam_*".into(),
+            vec![BoundLocation {
+                workspace: "utility".into(),
+                frame_index: 0,
+                fixed_dimensions: None,
+            }],
+        );
+        ab.bindings.insert(
+            "steam_app_*".into(),
+            vec![BoundLocation {
+                workspace: "steam-games".into(),
+                frame_index: 0,
+                fixed_dimensions: Some((1920, 1080)),
+            }],
+        );
+
+        let locs = ab.locations_for("steam_app_42").unwrap();
+        assert_eq!(locs[0].workspace, "steam-games");
+        assert_eq!(locs[0].fixed_dimensions, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn save_to_path_writes_atomically() {
+        let path = std::env::temp_dir().join(format!(
+            "notion-river-bindings-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut ab = AppBindings::default();
+        ab.bindings.insert(
+            "foot".into(),
+            vec![BoundLocation {
+                workspace: "term".into(),
+                frame_index: 0,
+                fixed_dimensions: None,
+            }],
+        );
+        ab.save_to_path(&path);
+        let parsed: AppBindings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.bindings["foot"][0].workspace, "term");
+        let _ = std::fs::remove_file(&path);
     }
 }

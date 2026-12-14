@@ -961,6 +961,10 @@ impl SplitNode {
                 if !*floating {
                     return false;
                 }
+                let left = left.clamp(0.0, 1.0);
+                let right = right.clamp(0.0, 1.0);
+                let top = top.clamp(0.0, 1.0);
+                let bottom = bottom.clamp(0.0, 1.0);
                 let width = (right - left).clamp(MIN_FLOAT_SIZE, 1.0);
                 let height = (bottom - top).clamp(MIN_FLOAT_SIZE, 1.0);
                 let x = left.clamp(0.0, 1.0 - width);
@@ -2032,6 +2036,9 @@ mod tests {
         );
         assert!(ff.x + ff.width <= 1.0 + 1e-6);
         assert!(ff.y + ff.height <= 1.0 + 1e-6);
+        // Anchored right/bottom edges must remain at 0.5 / 0.4 rather than jumping to 1.0.
+        assert!((ff.width - 0.5).abs() < 1e-5, "got width={}", ff.width);
+        assert!((ff.height - 0.4).abs() < 1e-5, "got height={}", ff.height);
     }
 
     #[test]

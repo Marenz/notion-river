@@ -1,6 +1,9 @@
 # notion-river configuration
 # Place this at ~/.config/notion-river/config.toml
 
+# Choose keybinding profile: "i3_neo" or "notion" (must stay at root, before any [section])
+active_profile = "i3_neo"
+
 [general]
 # Use physical key positions (layout index 0) instead of logical keysyms.
 # This makes keybindings work identically across keyboard layouts (e.g. Neo, Dvorak).
@@ -24,9 +27,6 @@ terminal = "contour"
 # window (focused via notion-ctl, switching workspaces if needed) or launch
 # the app. Works with stock rofi; needs no foreign-toplevel protocol.
 launcher = ["notion-rofi-launch"]
-
-# Choose keybinding profile: "i3_neo" or "notion"
-active_profile = "i3_neo"
 
 [appearance]
 # Window border colors (sent to River compositor)

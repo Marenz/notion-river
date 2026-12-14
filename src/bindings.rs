@@ -280,6 +280,7 @@ pub fn builtin_i3_neo_resize_bindings() -> Vec<BindingConfig> {
     bind(&mut b, "super", "r", "exit_resize_mode", &[]);
     bind(&mut b, "", "Escape", "exit_resize_mode", &[]);
     bind(&mut b, "", "Return", "exit_resize_mode", &[]);
+    bind(&mut b, "super", "r", "exit_resize_mode", &[]);
 
     b
 }
@@ -392,6 +393,7 @@ pub fn builtin_notion_resize_bindings() -> Vec<BindingConfig> {
     bind(&mut b, "", "Right", "resize", &["right"]);
     bind(&mut b, "", "Escape", "exit_resize_mode", &[]);
     bind(&mut b, "", "Return", "exit_resize_mode", &[]);
+    bind(&mut b, "super", "r", "exit_resize_mode", &[]);
 
     b
 }
@@ -409,7 +411,7 @@ fn bind(out: &mut Vec<BindingConfig>, mods: &str, key: &str, action: &str, args:
 /// Get bindings for a profile, falling back to built-in defaults, with the
 /// config's `extra_bindings` applied on top.
 pub fn get_profile_bindings(config: &Config) -> (Vec<BindingConfig>, Vec<BindingConfig>) {
-    let (mut normal, resize) = if let Some(profile) = config.profiles.get(&config.active_profile)
+    let (mut normal, mut resize) = if let Some(profile) = config.profiles.get(&config.active_profile)
         && !profile.bindings.is_empty()
     {
         // The active profile has custom bindings in config.
@@ -421,9 +423,19 @@ pub fn get_profile_bindings(config: &Config) -> (Vec<BindingConfig>, Vec<Binding
         }
     };
 
+    // Never allow a custom profile to trap the user inside resize mode with zero exit keys.
+    if resize.is_empty() {
+        resize = builtin_i3_neo_resize_bindings();
+    }
+
     for extra in &config.extra_bindings {
         let mods = parse_modifiers(&extra.modifiers);
-        normal.retain(|b| !(b.key == extra.key && parse_modifiers(&b.modifiers) == mods));
+        let extra_sym = keysym_from_name(&extra.key);
+        normal.retain(|b| {
+            let same_key = b.key.eq_ignore_ascii_case(&extra.key)
+                || (extra_sym.is_some() && keysym_from_name(&b.key) == extra_sym);
+            !(same_key && parse_modifiers(&b.modifiers) == mods)
+        });
         normal.push(extra.clone());
     }
     (normal, resize)

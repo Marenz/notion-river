@@ -1059,12 +1059,15 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
             Event::Pressed => {
                 // Check if the click is on a tab bar — if so, determine which
                 // tab's window to operate on instead of the hovered window.
+                // Verify the pointer's current global coordinates are actually
+                // inside that frame's tab bar so a stale `wl_pointer_surface`
+                // from an earlier hover can never hijack clicks elsewhere.
                 let tab_window_id = state.wl_pointer_surface.and_then(|surface_id| {
                     let &decoration_win_id =
                         state.wm.decorations.surface_to_window.get(&surface_id)?;
                     let surface_x = state.wl_pointer_surface_x;
-                    // Find the frame this decoration belongs to
-                    let (frame, frame_width) =
+                    let border = state.wm.config.general.border_width as i32;
+                    let (frame, rect) =
                         state.wm.workspaces.workspaces.iter().find_map(|ws| {
                             let fid = ws.root.find_frame_with_window(decoration_win_id)?;
                             let frame = ws.root.find_frame(fid)?;
@@ -1075,37 +1078,25 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                             let area = output.usable_rect();
                             let layouts = ws.root.calculate_layout(area, gap);
                             let (_, rect) = layouts.iter().find(|(id, _)| *id == fid)?;
-                            Some((frame, rect.width))
+                            Some((frame, *rect))
                         })?;
-                    if frame.windows.len() <= 1 {
-                        return None; // single tab, use normal hovered window
+                    let on_tab_bar = ptr_x >= rect.x
+                        && ptr_x < rect.x + rect.width
+                        && ptr_y >= rect.y
+                        && ptr_y < rect.y + crate::decorations::TAB_BAR_HEIGHT + border;
+                    if !on_tab_bar || frame.windows.len() <= 1 {
+                        return None;
                     }
-                    let scale = state
-                        .wm
-                        .workspaces
-                        .outputs
-                        .first()
-                        .map(|o| o.fractional_scale())
-                        .unwrap_or(1.0)
-                        .max(1.0);
-                    // Match the fallback used in rendering (decorations.rs):
-                    // use 2.0 when scale is unknown to avoid tab index mismatch
-                    let scale = if scale > 1.0 { scale } else { 2.0 };
-                    let tab_width = (frame_width as f64 * scale) / frame.windows.len() as f64;
-                    let tab_idx = (surface_x / tab_width) as usize;
+                    // wl_pointer surface_x is in logical coordinates (0..rect.width).
+                    let tab_width = rect.width.max(1) as f64 / frame.windows.len() as f64;
+                    let tab_idx = (surface_x.max(0.0) / tab_width) as usize;
                     let tab_idx = tab_idx.min(frame.windows.len() - 1);
                     Some(frame.windows[tab_idx].window_id)
                 });
 
-                // For move operations, always use hovered_id (the active/visible
-                // window). Tab-specific resolution only matters for resize where
-                // you might want to resize a specific non-active tab's split.
-                // For moves, the user wants to drag the window they can see.
-                let effective_id = if is_move {
-                    hovered_id
-                } else {
-                    tab_window_id.or(hovered_id)
-                };
+                // Dragging from a specific tab moves that tab; otherwise fall
+                // back to the hovered window.
+                let effective_id = tab_window_id.or(hovered_id);
                 let hovered_win =
                     effective_id.and_then(|hid| state.wm.windows.iter().find(|w| w.id == hid));
 

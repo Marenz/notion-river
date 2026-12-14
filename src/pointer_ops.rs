@@ -216,6 +216,13 @@ impl WindowManager {
             zone
         };
 
+        // Dropping a window as a tab onto its own frame is a no-op (keep tab order).
+        if src_fid == target_frame_id && matches!(zone, DropZone::Tab | DropZone::Swap) {
+            self.workspaces.workspaces[ws_id.0].focused_frame = target_frame_id;
+            self.workspaces.focused_workspace = ws_id;
+            return;
+        }
+
         // Get the window ref
         let win_ref = self.workspaces.workspaces.iter().find_map(|ws| {
             ws.root
@@ -267,6 +274,7 @@ impl WindowManager {
         if let Some(win) = self.windows.iter_mut().find(|w| w.id == window_id) {
             win.frame_id = Some(ws.focused_frame);
         }
+        self.workspaces.focused_workspace = ws_id;
 
         log::info!(
             "Pointer drag: window {} -> {:?} zone {:?}",
@@ -337,6 +345,7 @@ impl WindowManager {
         }
 
         self.workspaces.workspaces[ws_id.0].focused_frame = dst_fid;
+        self.workspaces.focused_workspace = ws_id;
         true
     }
 
@@ -366,8 +375,8 @@ impl WindowManager {
             grab_bottom: bool,
             start_rect: FloatRect,
             start_area: Rect,
-            pointer_x: i32,
-            pointer_y: i32,
+            dx: i32,
+            dy: i32,
         }
 
         let mut float_moves: Vec<FloatMoveCmd> = Vec::new();
@@ -450,8 +459,6 @@ impl WindowManager {
                     start_area,
                     ..
                 } => {
-                    let cur_x = s.op_start_pointer_x + s.op_dx;
-                    let cur_y = s.op_start_pointer_y + s.op_dy;
                     float_resizes.push(FloatResizeCmd {
                         workspace_id: *workspace_id,
                         split_path: split_path.clone(),
@@ -462,8 +469,8 @@ impl WindowManager {
                         grab_bottom: *grab_bottom,
                         start_rect: *start_rect,
                         start_area: *start_area,
-                        pointer_x: cur_x,
-                        pointer_y: cur_y,
+                        dx: s.op_dx,
+                        dy: s.op_dy,
                     });
                 }
                 _ => {}
@@ -520,33 +527,43 @@ impl WindowManager {
             }
         }
 
-        // Apply floating-half resizes: the grabbed edges follow the pointer
-        // (fractional, relative to the floating split's area).
+        // Apply floating-half resizes by offsetting the grabbed edges by the
+        // relative pointer delta so edges never teleport to the cursor on drag start.
         for cmd in float_resizes {
-            let frac_x =
-                (cmd.pointer_x - cmd.start_area.x) as f32 / cmd.start_area.width.max(1) as f32;
-            let frac_y =
-                (cmd.pointer_y - cmd.start_area.y) as f32 / cmd.start_area.height.max(1) as f32;
-            let left = if cmd.grab_left {
-                frac_x
+            let min_sz = crate::layout::MIN_FLOAT_SIZE;
+            let dx_frac = cmd.dx as f32 / cmd.start_area.width.max(1) as f32;
+            let dy_frac = cmd.dy as f32 / cmd.start_area.height.max(1) as f32;
+            let start_right = cmd.start_rect.x + cmd.start_rect.width;
+            let start_bottom = cmd.start_rect.y + cmd.start_rect.height;
+
+            let (left, right) = if cmd.grab_left {
+                (
+                    (cmd.start_rect.x + dx_frac).clamp(0.0, (start_right - min_sz).max(0.0)),
+                    start_right,
+                )
+            } else if cmd.grab_right {
+                (
+                    cmd.start_rect.x,
+                    (start_right + dx_frac).clamp((cmd.start_rect.x + min_sz).min(1.0), 1.0),
+                )
             } else {
-                cmd.start_rect.x
+                (cmd.start_rect.x, start_right)
             };
-            let right = if cmd.grab_right {
-                frac_x
+
+            let (top, bottom) = if cmd.grab_top {
+                (
+                    (cmd.start_rect.y + dy_frac).clamp(0.0, (start_bottom - min_sz).max(0.0)),
+                    start_bottom,
+                )
+            } else if cmd.grab_bottom {
+                (
+                    cmd.start_rect.y,
+                    (start_bottom + dy_frac).clamp((cmd.start_rect.y + min_sz).min(1.0), 1.0),
+                )
             } else {
-                cmd.start_rect.x + cmd.start_rect.width
+                (cmd.start_rect.y, start_bottom)
             };
-            let top = if cmd.grab_top {
-                frac_y
-            } else {
-                cmd.start_rect.y
-            };
-            let bottom = if cmd.grab_bottom {
-                frac_y
-            } else {
-                cmd.start_rect.y + cmd.start_rect.height
-            };
+
             if let Some(ws) = self.workspaces.workspaces.get_mut(cmd.workspace_id.0) {
                 ws.root.set_floating_half_edges(
                     &cmd.split_path,

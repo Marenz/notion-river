@@ -282,15 +282,17 @@ pub fn hex_to_argb(hex: &str) -> u32 {
             let v = u32::from_str_radix(hex, 16).unwrap_or(0x333333);
             0xFF000000 | v
         }
-        8 => {
-            let v = u32::from_str_radix(hex, 16).unwrap_or(0xFF333333);
-            // Input is RRGGBBAA, convert to AARRGGBB
-            let r = (v >> 24) & 0xFF;
-            let g = (v >> 16) & 0xFF;
-            let b = (v >> 8) & 0xFF;
-            let a = v & 0xFF;
-            (a << 24) | (r << 16) | (g << 8) | b
-        }
+        8 => match u32::from_str_radix(hex, 16) {
+            Ok(v) => {
+                // Input is RRGGBBAA, convert to AARRGGBB
+                let r = (v >> 24) & 0xFF;
+                let g = (v >> 16) & 0xFF;
+                let b = (v >> 8) & 0xFF;
+                let a = v & 0xFF;
+                (a << 24) | (r << 16) | (g << 8) | b
+            }
+            Err(_) => 0xFF333333,
+        },
         _ => 0xFF333333,
     }
 }
@@ -596,6 +598,26 @@ mod tests {
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.commands.terminal, "foot");
         assert_eq!(config.commands.launcher, vec!["notion-rofi-launch"]);
+    }
+
+    #[test]
+    fn hex_to_argb_invalid_8char_returns_opaque_fallback() {
+        assert_eq!(hex_to_argb("#zzzzzzzz"), 0xFF333333);
+        assert_eq!(hex_to_argb("#cba6f780"), 0x80cba6f7);
+    }
+
+    #[test]
+    fn example_configs_parse_and_set_root_profile() {
+        let example = include_str!("../config.example.toml");
+        let cfg: Config = toml::from_str(example).expect("config.example.toml must parse");
+        assert_eq!(cfg.active_profile, "i3_neo");
+        // Verify active_profile is at root (not buried under [commands]):
+        let overridden = example.replace("active_profile = \"i3_neo\"", "active_profile = \"notion\"");
+        let cfg2: Config = toml::from_str(&overridden).unwrap();
+        assert_eq!(cfg2.active_profile, "notion");
+
+        let example2 = include_str!("../config-examples/notion-river.toml");
+        let _: Config = toml::from_str(example2).expect("config-examples/notion-river.toml must parse");
     }
 }
 

@@ -439,6 +439,10 @@ impl WindowManager {
         let t_actions = manage_t0.elapsed();
         self.handle_control_requests(river_outputs);
         let t_control = manage_t0.elapsed();
+        // Apply live pointer resize/move deltas during manage so
+        // `apply_window_management` proposes the updated dimensions on the
+        // same frame (eliminating the 1-frame lag vs borders/size badges).
+        self.handle_seat_ops();
         self.enforce_app_bindings();
         let t_bindings = manage_t0.elapsed();
         self.apply_window_management(proxy);
@@ -487,52 +491,52 @@ impl WindowManager {
     }
 
     /// Enforce app bindings by moving bound windows into a visible bound frame
-    /// whenever one exists.
+    /// whenever one exists and the window is not already in any visible bound
+    /// frame for its app (supports exact and wildcard patterns).
     pub(crate) fn enforce_app_bindings(&mut self) {
         // Collect moves to avoid borrow issues: (window_id, src_frame_id, dst_ws_idx, dst_frame_id)
         let mut moves: Vec<(u64, crate::layout::FrameId, usize, crate::layout::FrameId)> =
             Vec::new();
 
-        for (app_id, locations) in &self.app_bindings.bindings {
-            // Find the first visible bound frame for this app.
-            let target = locations.iter().find_map(|loc| {
-                let ws = self
-                    .workspaces
-                    .workspaces
-                    .iter()
-                    .find(|w| w.name == loc.workspace)?;
-                ws.active_output?;
-                let frame_ids = ws.root.all_frame_ids();
-                let fid = *frame_ids.get(loc.frame_index)?;
-                Some((ws.id.0, fid))
-            });
+        for win in &self.windows {
+            if win.floating || win.closed || win.app_id.is_empty() {
+                continue;
+            }
+            let Some(locations) = self.app_bindings.locations_for(&win.app_id) else {
+                continue;
+            };
+            // Resolve all currently visible bound frames for this app.
+            let visible_targets: Vec<(usize, crate::layout::FrameId)> = locations
+                .iter()
+                .filter_map(|loc| {
+                    let ws = self
+                        .workspaces
+                        .workspaces
+                        .iter()
+                        .find(|w| w.name == loc.workspace)?;
+                    ws.active_output?;
+                    let frame_ids = ws.root.all_frame_ids();
+                    let fid = *frame_ids.get(loc.frame_index)?;
+                    Some((ws.id.0, fid))
+                })
+                .collect();
 
-            let Some((dst_ws_idx, dst_fid)) = target else {
+            let Some(&(dst_ws_idx, dst_fid)) = visible_targets.first() else {
                 continue;
             };
 
-            // Find all non-floating windows with this app_id
-            let window_ids: Vec<u64> = self
-                .windows
-                .iter()
-                .filter(|w| w.app_id == *app_id && !w.floating)
-                .map(|w| w.id)
-                .collect();
+            let current = self.workspaces.workspaces.iter().find_map(|ws| {
+                ws.root
+                    .find_frame_with_window(win.id)
+                    .map(|fid| (ws.id.0, fid))
+            });
+            let Some((current_ws_idx, current_frame)) = current else {
+                continue;
+            };
 
-            for &wid in &window_ids {
-                // Find which workspace/frame this window is in
-                let current = self.workspaces.workspaces.iter().find_map(|ws| {
-                    ws.root.find_frame_with_window(wid).map(|fid| (ws.id.0, fid))
-                });
-
-                let (current_ws_idx, current_frame) = match current {
-                    Some(c) => c,
-                    None => continue,
-                };
-
-                if current_ws_idx != dst_ws_idx || current_frame != dst_fid {
-                    moves.push((wid, current_frame, dst_ws_idx, dst_fid));
-                }
+            // If the window is already in ANY visible bound frame for its app, leave it there.
+            if !visible_targets.contains(&(current_ws_idx, current_frame)) {
+                moves.push((win.id, current_frame, dst_ws_idx, dst_fid));
             }
         }
 
@@ -1459,12 +1463,10 @@ impl WindowManager {
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
 
-                // Derive pointer modifier from the first keybinding's modifier
-                let pointer_mods = self
-                    .normal_bindings
-                    .first()
-                    .map(|b| Modifiers::from_bits_truncate(b.modifiers))
-                    .unwrap_or(Modifiers::Mod4);
+                // Use Super (Mod4) for Super+LMB move / Super+RMB resize rather
+                // than inferring from normal_bindings[0] (which could be an
+                // unmodified media key in a custom profile).
+                let pointer_mods = Modifiers::Mod4;
 
                 let move_proxy =
                     seat.proxy
@@ -1602,8 +1604,18 @@ impl WindowManager {
             }
         }
 
-        // Focus-follows-mouse (including floating windows)
-        if self.config.general.focus_follows_mouse && !has_keyboard_action {
+        // Focus-follows-mouse (including floating windows).
+        // Pause FFM while a pointer drag/resize op is active or a layer-shell
+        // surface (e.g. rofi) holds keyboard focus so focus isn't stolen mid-op.
+        let has_active_seat_op = self
+            .seats
+            .values()
+            .any(|s| !matches!(s.op, SeatOp::None) || s.op_release);
+        if self.config.general.focus_follows_mouse
+            && !has_keyboard_action
+            && !has_active_seat_op
+            && !self.layer_shell_has_focus
+        {
             // Check if pointer is hovering a floating window
             let hovered_floating: Option<u64> = self.seats.values().find_map(|seat| {
                 let wid = seat.hovered.as_ref().map(|w| w.id().protocol_id() as u64)?;
