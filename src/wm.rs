@@ -204,6 +204,8 @@ pub struct ManagedWindow {
     /// Floating position.
     pub float_x: i32,
     pub float_y: i32,
+    /// Saved floating geometry before entering fullscreen, restored on exit.
+    pub pre_fullscreen_float: Option<(i32, i32, i32, i32)>,
     /// Whether this floating window has been positioned with its real dimensions.
     pub float_positioned: bool,
     pub pointer_move_requested: Option<RiverSeatV1>,
@@ -1083,10 +1085,20 @@ impl WindowManager {
                         if *window_id == *id =>
                     {
                         seat.op = SeatOp::None;
+                        seat.op_release = false;
                         seat.proxy.op_end();
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // Explicitly destroy River protocol objects for closed windows so they
+        // do not leak server-side resources.
+        for win in &self.windows {
+            if win.closed {
+                win.node.destroy();
+                win.proxy.destroy();
             }
         }
 
@@ -1168,6 +1180,7 @@ impl WindowManager {
             .map(|w| w.app_id.clone())
             .collect();
 
+        let mut revealed_bound_ws = false;
         for window in self.windows.iter_mut().filter(|w| w.new) {
             let title_preview: String = window.title.chars().take(40).collect();
             log::info!(
@@ -1305,6 +1318,7 @@ impl WindowManager {
                     ws_name
                 );
                 self.workspaces.switch_workspace(&ws_name);
+                revealed_bound_ws = true;
             }
 
             if let Some(frame) = self.workspaces.workspaces[target_ws_idx]
@@ -1331,6 +1345,9 @@ impl WindowManager {
                 .proxy
                 .set_tiled(Edges::Left | Edges::Right | Edges::Top | Edges::Bottom);
             window.new = false;
+        }
+        if revealed_bound_ws {
+            self.hide_hidden_workspace_windows();
         }
 
         // Restore by identity, not by the compositor's reconnect announcement
@@ -1359,7 +1376,15 @@ impl WindowManager {
                 log::info!("All saved windows restored, clearing saved state");
                 self.saved_state = None;
                 self.saved_tabs.clear();
-                self.saved_output_workspaces.clear();
+                // Keep saved_output_workspaces until outputs have stable
+                // identity and restore_output_workspaces has had a chance to
+                // run (avoids dropping it on ManageStart #1 before wl_output
+                // descriptions arrive).
+                if self.workspaces.all_outputs_have_geometry()
+                    && self.workspaces.all_outputs_have_stable_identity()
+                {
+                    self.saved_output_workspaces.clear();
+                }
             }
         }
     }
@@ -1751,6 +1776,7 @@ impl ManagedWindow {
             floating_kind: FloatingKind::Dialog,
             float_x: 100,
             float_y: 100,
+            pre_fullscreen_float: None,
             float_positioned: false,
             pointer_move_requested: None,
             pointer_resize_requested: None,

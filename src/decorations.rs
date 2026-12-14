@@ -64,6 +64,14 @@ impl DecorationManager {
         Self::default()
     }
 
+    /// Force all tab bars to redraw on the next render cycle (e.g. after config reload).
+    pub fn invalidate_all(&mut self) {
+        for dec in self.decorations.values_mut() {
+            dec.last_hash = 0;
+            dec.last_width = 0;
+        }
+    }
+
     /// Draw a tab bar above a window. Called during the render phase.
     ///
     /// `window_id` - the managed window's id
@@ -313,6 +321,14 @@ pub struct EmptyFrameManager {
 impl EmptyFrameManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Force all empty-frame outlines to redraw on the next render cycle.
+    pub fn invalidate_all(&mut self) {
+        for ind in self.indicators.values_mut() {
+            ind.last_width = 0;
+            ind.last_height = 0;
+        }
     }
 
     /// Draw an empty frame border indicator.

@@ -1076,6 +1076,7 @@ impl WorkspaceManager {
     }
 
     /// Get a workspace by name mutably.
+    #[allow(dead_code)]
     pub fn workspace_by_name_mut(&mut self, name: &str) -> Option<&mut Workspace> {
         self.workspaces.iter_mut().find(|w| w.name == name)
     }

@@ -173,16 +173,25 @@ pub fn save_state(workspaces: &WorkspaceManager, windows: &[crate::wm::ManagedWi
 
     let path = state_path();
     let backup = backup_path();
+    let tmp = path.with_extension("json.tmp");
     match serde_json::to_string_pretty(&state) {
         Ok(json) => {
-            // Rotate: current → backup, then write new current
+            // Only rotate existing state to backup if it parses cleanly so a
+            // corrupt main file never overwrites a good backup.
             if path.exists()
+                && std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<SavedState>(&s).ok())
+                    .is_some()
                 && let Err(e) = std::fs::copy(&path, &backup)
             {
                 log::warn!("Failed to rotate state backup: {e}");
             }
-            if let Err(e) = std::fs::write(&path, json) {
-                log::error!("Failed to save state to {}: {e}", path.display());
+            if let Err(e) = std::fs::write(&tmp, &json) {
+                log::error!("Failed to write state tmp file {}: {e}", tmp.display());
+            } else if let Err(e) = std::fs::rename(&tmp, &path) {
+                log::error!("Failed to rename state file {}: {e}", path.display());
+                let _ = std::fs::remove_file(&tmp);
             } else {
                 log::info!("Saved state to {}", path.display());
             }
@@ -318,9 +327,11 @@ pub fn restore_layout(
             // Keep the original tabs intact while saved matching slots are consumed.
             let all_ids = ws.root.all_frame_ids();
             collect_active_tabs(&saved_ws.root, &all_ids, 0, &mut active_tabs);
-            // Restore focused frame
+            // Restore focused frame (always update to a live FrameId in the new tree)
             if saved_ws.focused_frame_index < all_ids.len() {
                 ws.focused_frame = all_ids[saved_ws.focused_frame_index];
+            } else if let Some(&first_id) = all_ids.first() {
+                ws.focused_frame = first_id;
             }
             log::info!("Restored layout for workspace '{}'", saved_ws.name);
         }
@@ -422,28 +433,53 @@ fn restore_node(saved: &SavedNode) -> SplitNode {
             float_second,
             first,
             second,
-        } => SplitNode::Split {
-            orientation: match orientation.as_str() {
-                "h" => Orientation::Horizontal,
-                _ => Orientation::Vertical,
-            },
-            ratio: *ratio,
-            floating: *floating,
-            float_first: crate::layout::FloatRect {
-                x: float_first.x,
-                y: float_first.y,
-                width: float_first.width,
-                height: float_first.height,
-            },
-            float_second: crate::layout::FloatRect {
-                x: float_second.x,
-                y: float_second.y,
-                width: float_second.width,
-                height: float_second.height,
-            },
-            first: Box::new(restore_node(first)),
-            second: Box::new(restore_node(second)),
-        },
+        } => {
+            let sanitize_rect = |r: &SavedFloatRect| {
+                let x = if r.x.is_finite() {
+                    r.x.clamp(0.0, 1.0 - crate::layout::MIN_FLOAT_SIZE)
+                } else {
+                    0.0
+                };
+                let y = if r.y.is_finite() {
+                    r.y.clamp(0.0, 1.0 - crate::layout::MIN_FLOAT_SIZE)
+                } else {
+                    0.0
+                };
+                let width = if r.width.is_finite() {
+                    r.width.clamp(crate::layout::MIN_FLOAT_SIZE, 1.0 - x)
+                } else {
+                    1.0 - x
+                };
+                let height = if r.height.is_finite() {
+                    r.height.clamp(crate::layout::MIN_FLOAT_SIZE, 1.0 - y)
+                } else {
+                    1.0 - y
+                };
+                crate::layout::FloatRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            };
+            let clean_ratio = if ratio.is_finite() {
+                ratio.clamp(0.1, 0.9)
+            } else {
+                0.5
+            };
+            SplitNode::Split {
+                orientation: match orientation.as_str() {
+                    "h" => Orientation::Horizontal,
+                    _ => Orientation::Vertical,
+                },
+                ratio: clean_ratio,
+                floating: *floating,
+                float_first: sanitize_rect(float_first),
+                float_second: sanitize_rect(float_second),
+                first: Box::new(restore_node(first)),
+                second: Box::new(restore_node(second)),
+            }
+        }
     }
 }
 

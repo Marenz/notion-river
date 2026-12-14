@@ -462,7 +462,9 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 state.wm_unavailable = true;
             }
             Event::Finished => {
-                log::info!("Compositor finished, exiting");
+                log::info!("Compositor finished, saving state and exiting");
+                crate::state::save_state(&state.wm.workspaces, &state.wm.windows);
+                drop(state.wm.control.take());
                 std::process::exit(0);
             }
             Event::ManageStart => {
@@ -632,6 +634,7 @@ mod dialog_tests {
                 floating_kind: FloatingKind::Dialog,
                 float_x: 0,
                 float_y: 0,
+                pre_fullscreen_float: None,
                 float_positioned: false,
                 pointer_move_requested: None,
                 pointer_resize_requested: None,
@@ -865,9 +868,11 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
                 if let Some(output) = state.wm.workspaces.output_mut(oid) {
                     output.removed = true;
                 }
-                // Drop the river_output proxy and its wl_output global mapping
-                // so they don't accumulate across hotplug cycles.
-                state.river_outputs.remove(&oid.0);
+                // Destroy and drop the river_output proxy and its wl_output global
+                // mapping so they don't accumulate across hotplug cycles.
+                if let Some(output_proxy) = state.river_outputs.remove(&oid.0) {
+                    output_proxy.destroy();
+                }
                 state.wl_output_map.retain(|_, mapped| *mapped != oid);
             }
             Event::WlOutput { name: global_name } => {

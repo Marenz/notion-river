@@ -114,18 +114,20 @@ impl WindowManager {
                 }
                 if win.width > 0 && win.height > 0 {
                     // Recenter if the window hasn't been positioned with real dims yet
-                    if !win.float_positioned {
-                        if let Some(area) = float_area {
-                            win.position_floating(area);
-                        }
+                    if !win.float_positioned
+                        && let Some(area) = float_area
+                    {
+                        win.position_floating(area);
                         win.float_positioned = true;
                         if win.floating_kind.should_auto_focus() {
                             newly_positioned_float = Some(win.id);
                         }
                     }
-                    // Only propose when dimensions changed (avoids resize popups)
-                    if win.width != win.last_proposed_width
-                        || win.height != win.last_proposed_height
+                    // Don't override a fullscreen floating window's proposed
+                    // output dimensions back to its old small size.
+                    if !win.fullscreen
+                        && (win.width != win.last_proposed_width
+                            || win.height != win.last_proposed_height)
                     {
                         win.proxy.propose_dimensions(win.width, win.height);
                         win.last_proposed_width = win.width;
@@ -450,20 +452,43 @@ impl WindowManager {
             self.empty_frames.cleanup(&empty_ids);
         }
 
-        // Position and style floating windows (only if they have real dimensions)
-        let float_border_color = parse_hex_color(&self.config.appearance.active_border);
+        // Position and style visible floating windows (only if they have real dimensions)
+        let float_border_active = parse_hex_color(&self.config.appearance.active_border);
+        let float_border_inactive = parse_hex_color(&self.config.appearance.inactive_border);
+        let visible_frame_ids: HashSet<FrameId> = self
+            .workspaces
+            .visible_workspaces()
+            .iter()
+            .flat_map(|ws| ws.root.all_frame_ids())
+            .collect();
         for win in &self.windows {
-            if win.floating && win.width > 0 && win.height > 0 {
-                win.node.set_position(win.float_x, win.float_y);
-                win.node.place_top();
+            if !win.floating || win.width <= 0 || win.height <= 0 {
+                continue;
+            }
+            if !win
+                .frame_id
+                .is_some_and(|fid| visible_frame_ids.contains(&fid))
+            {
+                continue;
+            }
+            win.node.set_position(win.float_x, win.float_y);
+            win.node.place_top();
+            if win.fullscreen {
+                win.proxy.set_borders(Edges::None, 0, 0, 0, 0, 0);
+            } else {
                 let all_edges = Edges::Left | Edges::Right | Edges::Top | Edges::Bottom;
+                let border_color = if self.focused_floating == Some(win.id) {
+                    float_border_active
+                } else {
+                    float_border_inactive
+                };
                 win.proxy.set_borders(
                     all_edges,
                     border,
-                    float_border_color.0,
-                    float_border_color.1,
-                    float_border_color.2,
-                    float_border_color.3,
+                    border_color.0,
+                    border_color.1,
+                    border_color.2,
+                    border_color.3,
                 );
             }
         }

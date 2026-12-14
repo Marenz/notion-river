@@ -46,7 +46,7 @@ pub struct FloatRect {
 }
 
 /// Minimum size of a floating half, as a fraction of the split's area.
-const MIN_FLOAT_SIZE: f32 = 0.1;
+pub const MIN_FLOAT_SIZE: f32 = 0.1;
 
 impl FloatRect {
     /// The full parent area (0,0 .. 1,1).

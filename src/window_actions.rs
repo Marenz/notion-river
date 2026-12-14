@@ -73,19 +73,38 @@ impl WindowManager {
                         win.proxy.exit_fullscreen();
                         win.proxy.inform_not_fullscreen();
                         win.fullscreen = false;
+                        if win.floating
+                            && let Some((fx, fy, fw, fh)) = win.pre_fullscreen_float.take()
+                        {
+                            win.float_x = fx;
+                            win.float_y = fy;
+                            win.float_positioned = true;
+                            if fw > 0 && fh > 0 {
+                                win.proxy.propose_dimensions(fw, fh);
+                                win.last_proposed_width = fw;
+                                win.last_proposed_height = fh;
+                            }
+                        }
                         log::info!("Exiting fullscreen for window {wid}");
                     } else {
                         let output_id = if win.floating {
+                            let cx = win.float_x + win.width / 2;
+                            let cy = win.float_y + win.height / 2;
                             self.workspaces
                                 .outputs
                                 .iter()
                                 .find(|output| {
-                                    win.float_x >= output.x
-                                        && win.float_x < output.x + output.width
-                                        && win.float_y >= output.y
-                                        && win.float_y < output.y + output.height
+                                    !output.removed
+                                        && cx >= output.x
+                                        && cx < output.x + output.width
+                                        && cy >= output.y
+                                        && cy < output.y + output.height
                                 })
                                 .map(|output| output.id)
+                                .or_else(|| {
+                                    self.workspaces.workspaces[self.workspaces.focused_workspace.0]
+                                        .active_output
+                                })
                         } else {
                             self.workspaces.workspaces[self.workspaces.focused_workspace.0]
                                 .active_output
@@ -93,8 +112,11 @@ impl WindowManager {
                         let output_proxy = output_id.and_then(|oid| river_outputs.get(&oid.0));
                         if let Some(output) = output_proxy {
                             if win.floating
-                                && let Some(output_info) = output_id.and_then(|oid| self.workspaces.output(oid))
+                                && let Some(output_info) =
+                                    output_id.and_then(|oid| self.workspaces.output(oid))
                             {
+                                win.pre_fullscreen_float =
+                                    Some((win.float_x, win.float_y, win.width, win.height));
                                 win.float_x = output_info.x;
                                 win.float_y = output_info.y;
                                 win.float_positioned = true;
@@ -108,7 +130,6 @@ impl WindowManager {
                                     win.last_proposed_width = output_info.width;
                                     win.last_proposed_height = output_info.height;
                                 }
-                                win.node.set_position(output_info.x, output_info.y);
                             }
                             win.proxy.fullscreen(output);
                             win.proxy.inform_fullscreen();
@@ -126,6 +147,7 @@ impl WindowManager {
                 let frame_id = ws.focused_frame;
                 if let Some(frame) = ws.root.find_frame(frame_id)
                     && let Some(win_ref) = frame.active_window()
+                    && !win_ref.app_id.is_empty()
                     && let Some(fi) = crate::app_bindings::AppBindings::frame_index(
                         &self.workspaces,
                         ws.id,
@@ -145,6 +167,7 @@ impl WindowManager {
                 let frame_id = ws.focused_frame;
                 if let Some(frame) = ws.root.find_frame(frame_id)
                     && let Some(win_ref) = frame.active_window()
+                    && !win_ref.app_id.is_empty()
                     && let Some(fi) = crate::app_bindings::AppBindings::frame_index(
                         &self.workspaces,
                         ws.id,
@@ -158,14 +181,65 @@ impl WindowManager {
             }
 
             Action::ToggleFloat => {
-                let ws = &self.workspaces.workspaces[self.workspaces.focused_workspace.0];
-                let frame_id = ws.focused_frame;
-                if let Some(frame) = ws.root.find_frame(frame_id)
-                    && let Some(win_ref) = frame.active_window()
+                let ws_idx = self.workspaces.focused_workspace.0;
+                let frame_id = self.workspaces.workspaces[ws_idx].focused_frame;
+
+                // If a floating window is focused, unfloat it into the focused frame.
+                if let Some(wid) = self.focused_floating.take()
+                    && let Some(win) = self
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.id == wid && w.floating && !w.closed)
                 {
-                    let wid = win_ref.window_id;
+                    win.floating = false;
+                    win.float_positioned = false;
+                    win.pre_fullscreen_float = None;
+                    win.frame_id = Some(frame_id);
+                    win.proxy.use_ssd();
+                    win.proxy.set_tiled(
+                        crate::protocol::river_window_v1::Edges::Left
+                            | crate::protocol::river_window_v1::Edges::Right
+                            | crate::protocol::river_window_v1::Edges::Top
+                            | crate::protocol::river_window_v1::Edges::Bottom,
+                    );
+                    let win_ref = crate::layout::WindowRef {
+                        window_id: win.id,
+                        app_id: win.app_id.clone(),
+                        title: win.title.clone(),
+                    };
+                    if let Some(frame) = self.workspaces.workspaces[ws_idx]
+                        .root
+                        .find_frame_mut(frame_id)
+                    {
+                        frame.add_window(win_ref);
+                    }
+                    log::info!("Unfloated window {wid} into frame {frame_id:?}");
+                    return;
+                }
+
+                // Otherwise, detach the active tiled window from its frame and float it.
+                let active_wid = self.workspaces.workspaces[ws_idx]
+                    .root
+                    .find_frame(frame_id)
+                    .and_then(|f| f.active_window())
+                    .map(|w| w.window_id);
+                if let Some(wid) = active_wid {
+                    if let Some(frame) = self.workspaces.workspaces[ws_idx]
+                        .root
+                        .find_frame_mut(frame_id)
+                    {
+                        frame.remove_window(wid);
+                    }
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
-                        win.floating = !win.floating;
+                        win.floating = true;
+                        win.float_positioned = false;
+                        win.frame_id = Some(frame_id);
+                        win.proxy
+                            .set_tiled(crate::protocol::river_window_v1::Edges::None);
+                        win.last_proposed_width = -1;
+                        win.last_proposed_height = -1;
+                        self.focused_floating = Some(wid);
+                        log::info!("Floated window {wid} from frame {frame_id:?}");
                     }
                 }
             }
@@ -343,26 +417,73 @@ impl WindowManager {
             }
 
             Action::MoveToWorkspace(name) => {
-                let ws = &mut self.workspaces.workspaces[self.workspaces.focused_workspace.0];
-                let frame_id = ws.focused_frame;
+                let src_ws_idx = self.workspaces.focused_workspace.0;
+                // Validate target workspace and its focused frame BEFORE removing
+                // the window from the source frame so we never orphan a window.
+                let Some((target_ws_idx, target_frame)) = self
+                    .workspaces
+                    .workspaces
+                    .iter()
+                    .enumerate()
+                    .find(|(_, ws)| ws.name == name)
+                    .and_then(|(idx, ws)| {
+                        ws.root
+                            .find_frame(ws.focused_frame)
+                            .map(|_| (idx, ws.focused_frame))
+                    })
+                else {
+                    log::warn!("MoveToWorkspace: target workspace '{name}' not found");
+                    return;
+                };
+                if target_ws_idx == src_ws_idx {
+                    return;
+                }
 
-                if let Some(frame) = ws.root.find_frame(frame_id)
-                    && let Some(win_ref) = frame.active_window().cloned()
+                // If a floating window is focused, move its workspace anchor.
+                if let Some(wid) = self.focused_floating
+                    && let Some(win) = self
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.id == wid && w.floating && !w.closed)
                 {
+                    if win.fullscreen {
+                        win.proxy.exit_fullscreen();
+                        win.proxy.inform_not_fullscreen();
+                        win.fullscreen = false;
+                        win.pre_fullscreen_float = None;
+                    }
+                    win.frame_id = Some(target_frame);
+                    self.focused_floating = None;
+                    return;
+                }
+
+                let src_frame_id = self.workspaces.workspaces[src_ws_idx].focused_frame;
+                let win_ref = self.workspaces.workspaces[src_ws_idx]
+                    .root
+                    .find_frame(src_frame_id)
+                    .and_then(|frame| frame.active_window().cloned());
+
+                if let Some(win_ref) = win_ref {
                     let wid = win_ref.window_id;
-                    // Remove from current frame
-                    if let Some(src) = ws.root.find_frame_mut(frame_id) {
+                    if let Some(src) = self.workspaces.workspaces[src_ws_idx]
+                        .root
+                        .find_frame_mut(src_frame_id)
+                    {
                         src.remove_window(wid);
                     }
-                    // Find target workspace and add to its focused frame
-                    if let Some(target_ws) = self.workspaces.workspace_by_name_mut(&name) {
-                        let target_frame = target_ws.focused_frame;
-                        if let Some(dst) = target_ws.root.find_frame_mut(target_frame) {
-                            dst.add_window(win_ref);
+                    if let Some(dst) = self.workspaces.workspaces[target_ws_idx]
+                        .root
+                        .find_frame_mut(target_frame)
+                    {
+                        dst.add_window(win_ref);
+                    }
+                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
+                        if win.fullscreen {
+                            win.proxy.exit_fullscreen();
+                            win.proxy.inform_not_fullscreen();
+                            win.fullscreen = false;
                         }
-                        if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
-                            win.frame_id = Some(target_frame);
-                        }
+                        win.frame_id = Some(target_frame);
                     }
                 }
             }
@@ -451,13 +572,16 @@ impl WindowManager {
             Action::Restart => {
                 log::info!("Restarting WM — saving state");
                 crate::state::save_state(&self.workspaces, &self.windows);
+                drop(self.control.take());
                 std::process::exit(0);
             }
 
             Action::ReloadConfig => {
                 self.config = crate::config::Config::load();
-                log::info!("Configuration reloaded");
-                // TODO: re-parse bindings and re-register with seats
+                self.colors = self.config.appearance.colors();
+                self.decorations.invalidate_all();
+                self.empty_frames.invalidate_all();
+                log::info!("Configuration and appearance colors reloaded");
             }
         }
     }
@@ -520,7 +644,7 @@ impl WindowManager {
         Ok(())
     }
 
-    fn hide_hidden_workspace_windows(&mut self) {
+    pub(crate) fn hide_hidden_workspace_windows(&mut self) {
         let visible_frame_ids: std::collections::HashSet<FrameId> = self
             .workspaces
             .visible_workspaces()
@@ -789,8 +913,15 @@ impl WindowManager {
         }
 
         if ws.root.remove_frame(frame_id) {
-            // Focus the first remaining frame
-            ws.focused_frame = ws.root.first_frame_id();
+            // Focus the first remaining frame and reparent any floating windows
+            // that were anchored to the removed frame so they aren't hidden.
+            let replacement = ws.root.first_frame_id();
+            ws.focused_frame = replacement;
+            for win in &mut self.windows {
+                if win.floating && win.frame_id == Some(frame_id) {
+                    win.frame_id = Some(replacement);
+                }
+            }
             log::info!("Removed frame {frame_id:?}");
         }
     }
@@ -805,5 +936,161 @@ fn spawn_command(args: &[&str]) {
     match std::process::Command::new(args[0]).args(&args[1..]).spawn() {
         Ok(_) => log::info!("Spawned: {}", args.join(" ")),
         Err(e) => log::error!("Failed to spawn {}: {e}", args[0]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::layout::{SplitNode, WindowRef};
+    use crate::protocol::river_node_v1::RiverNodeV1;
+    use crate::protocol::river_window_v1::RiverWindowV1;
+    use crate::wm::{FloatingKind, ManagedWindow};
+    use crate::workspace::{Output, OutputId, WorkspaceManager};
+    use std::collections::HashMap;
+    use wayland_client::Proxy;
+
+    fn make_wm_and_proxies(
+        root: SplitNode,
+    ) -> (
+        WindowManager,
+        RiverWindowManagerV1,
+        wayland_backend::client::WeakBackend,
+    ) {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+        let wm_proxy = RiverWindowManagerV1::inert(backend.clone());
+
+        let config = Config::default();
+        let mut wm = WindowManager::new(config);
+        wm.workspaces = WorkspaceManager::new(&wm.config.workspaces, 0.5);
+        wm.workspaces.outputs.clear();
+        let mut out = Output::new(OutputId(1));
+        out.width = 1920;
+        out.height = 1080;
+        wm.workspaces.outputs.push(out);
+        let ws = &mut wm.workspaces.workspaces[0];
+        ws.active_output = Some(OutputId(1));
+        ws.focused_frame = root.first_frame_id();
+        ws.root = root;
+        wm.workspaces.focused_workspace = ws.id;
+        wm.app_bindings.bindings.clear();
+        (wm, wm_proxy, backend)
+    }
+
+    fn dummy_window(
+        backend: &wayland_backend::client::WeakBackend,
+        id: u64,
+        frame_id: FrameId,
+        floating: bool,
+    ) -> ManagedWindow {
+        ManagedWindow {
+            proxy: RiverWindowV1::inert(backend.clone()),
+            node: RiverNodeV1::inert(backend.clone()),
+            id,
+            app_id: "foot".into(),
+            title: "term".into(),
+            identifier: None,
+            width: 800,
+            height: 600,
+            last_proposed_width: 800,
+            last_proposed_height: 600,
+            new: false,
+            closed: false,
+            frame_id: Some(frame_id),
+            floating,
+            fullscreen: false,
+            capture_sessions: 0,
+            prefers_ssd: false,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 100,
+            float_y: 100,
+            pre_fullscreen_float: None,
+            float_positioned: true,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: crate::protocol::river_window_v1::Edges::None,
+        }
+    }
+
+    #[test]
+    fn toggle_float_detaches_and_reattaches_cleanly() {
+        let mut root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        root.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "foot".into(),
+            title: "term".into(),
+        });
+        let (mut wm, wm_proxy, backend) = make_wm_and_proxies(root);
+        wm.windows.push(dummy_window(&backend, 10, fid, false));
+
+        // Float the active tiled window: removed from frame, marked floating & focused.
+        wm.perform_action(Action::ToggleFloat, &wm_proxy, &HashMap::new());
+        assert!(wm.windows[0].floating);
+        assert_eq!(wm.focused_floating, Some(10));
+        assert!(wm.workspaces.workspaces[0]
+            .root
+            .find_frame(fid)
+            .unwrap()
+            .is_empty());
+
+        // Toggle again: unfloats back into the focused frame.
+        wm.perform_action(Action::ToggleFloat, &wm_proxy, &HashMap::new());
+        assert!(!wm.windows[0].floating);
+        assert_eq!(wm.focused_floating, None);
+        assert_eq!(
+            wm.workspaces.workspaces[0]
+                .root
+                .find_frame(fid)
+                .unwrap()
+                .windows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn move_to_missing_workspace_does_not_orphan_window() {
+        let mut root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        root.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "foot".into(),
+            title: "term".into(),
+        });
+        let (mut wm, wm_proxy, backend) = make_wm_and_proxies(root);
+        wm.windows.push(dummy_window(&backend, 20, fid, false));
+
+        wm.perform_action(
+            Action::MoveToWorkspace("does-not-exist".into()),
+            &wm_proxy,
+            &HashMap::new(),
+        );
+        assert_eq!(
+            wm.workspaces.workspaces[0]
+                .root
+                .find_frame(fid)
+                .unwrap()
+                .windows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn unsplit_reparents_anchored_floating_windows() {
+        let root = SplitNode::hsplit(0.5);
+        let ids = root.all_frame_ids();
+        let left = ids[0];
+        let right = ids[1];
+        let (mut wm, _wm_proxy, backend) = make_wm_and_proxies(root);
+        wm.workspaces.workspaces[0].focused_frame = right;
+        wm.windows.push(dummy_window(&backend, 30, right, true));
+
+        wm.perform_unsplit();
+        assert_eq!(wm.windows[0].frame_id, Some(left));
     }
 }
