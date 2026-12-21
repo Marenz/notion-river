@@ -52,7 +52,10 @@ cargo build --release
 # Build the pinned River release from vendored source. A package without River
 # is unusable, so dependency or compiler failures must fail the build.
 cd vendor/river
-%{zig} build -Doptimize=ReleaseSafe -Dxwayland
+# -Dcpu=baseline: zig targets the build machine's CPU by default, which made
+# the packaged River use AVX-512 from the CI runner and die with SIGILL
+# ("Illegal instruction") on most desktop CPUs.
+%{zig} build -Doptimize=ReleaseSafe -Dxwayland -Dcpu=baseline
 cd ../..
 
 %install
