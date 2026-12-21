@@ -8,8 +8,10 @@ active_profile = "i3_neo"
 # profiles use leader for every primary binding (and Leader+drag to move/resize
 # with the mouse); i3_neo uses secondary_leader for its second workspace bank.
 # Any modifier or "+" combination works, e.g. "alt" or "ctrl+alt" in a nested
-# session where the outer WM owns Super. Keep the two different. Takes effect
-# when notion-river restarts (reload_config does not re-register bindings).
+# session where the outer WM owns Super. Avoid "shift" in a leader (it merges
+# Leader+key with Leader+Shift+key); notion-river warns about any bindings the
+# leaders make indistinguishable. Takes effect when notion-river restarts
+# (reload_config does not re-register bindings).
 # leader = "super"
 # secondary_leader = "alt"
 

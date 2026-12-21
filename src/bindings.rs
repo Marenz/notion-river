@@ -19,20 +19,26 @@ pub mod modifiers {
     pub const CAPS_LOCK: u32 = 2;
     pub const CTRL: u32 = 4;
     pub const MOD1: u32 = 8; // Alt
-    pub const MOD2: u32 = 16; // Num Lock
+    /// Num Lock. Not bindable in River (locked modifier); kept for reference.
+    #[allow(dead_code)]
+    pub const MOD2: u32 = 16;
     pub const MOD3: u32 = 32;
     pub const MOD4: u32 = 64; // Super/Logo
     pub const MOD5: u32 = 128;
 }
 
 /// Bitmask of a single concrete modifier name, or `None` if it isn't one.
+///
+/// Only modifiers River can bind are accepted. River's `modifiers` enum
+/// deliberately omits the locked modifiers CapsLock (2) and NumLock/Mod2
+/// (16), and `Modifiers::from_bits_truncate` strips them at registration:
+/// a "mod2" binding would silently become a binding with no modifier at all.
 fn modifier_bit(name: &str) -> Option<u32> {
     match name.trim().to_lowercase().as_str() {
         "super" | "mod4" | "logo" => Some(modifiers::MOD4),
         "alt" | "mod1" => Some(modifiers::MOD1),
         "shift" => Some(modifiers::SHIFT),
         "ctrl" | "control" => Some(modifiers::CTRL),
-        "mod2" => Some(modifiers::MOD2),
         "mod3" => Some(modifiers::MOD3),
         "mod5" => Some(modifiers::MOD5),
         _ => None,
@@ -67,55 +73,69 @@ pub const SECONDARY_LEADER: &str = "secondary_leader";
 pub const DEFAULT_LEADER: &str = "super";
 pub const DEFAULT_SECONDARY_LEADER: &str = "alt";
 
+/// One validated leader: the modifier string it expands to, and its mask.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Leader {
+    modifiers: String,
+    mask: u32,
+}
+
+impl Leader {
+    /// A leader must be one or more bindable modifiers joined by "+".
+    fn parse(value: &str) -> Result<Self, String> {
+        let mut mask = 0;
+        for part in value.split('+') {
+            let part = part.trim();
+            if part.is_empty() {
+                return Err("empty modifier".to_string());
+            }
+            mask |= modifier_bit(part).ok_or_else(|| format!("unknown modifier '{part}'"))?;
+        }
+        Ok(Self {
+            modifiers: value.trim().to_string(),
+            mask,
+        })
+    }
+
+    /// Parse a config value; an invalid one is logged and replaced by the
+    /// default, so a typo can't leave the WM without bindings.
+    fn from_config(name: &str, value: &str, default: &str) -> Self {
+        Self::parse(value).unwrap_or_else(|e| {
+            log::error!("Invalid {name} = \"{value}\" ({e}); using \"{default}\"");
+            Self::parse(default).expect("default leader is valid")
+        })
+    }
+}
+
 /// The concrete modifiers the `leader` and `secondary_leader` placeholders
 /// stand for, validated from the config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaders {
-    leader: String,
-    secondary: String,
+    leader: Leader,
+    secondary: Leader,
 }
 
 impl Default for Leaders {
     fn default() -> Self {
-        Self {
-            leader: DEFAULT_LEADER.to_string(),
-            secondary: DEFAULT_SECONDARY_LEADER.to_string(),
-        }
+        Self::from_config(&Config::default())
     }
 }
 
 impl Leaders {
-    /// Validate the config's leader settings. An invalid value is logged and
-    /// replaced by its default, so a typo can't leave the WM without bindings.
     pub fn from_config(config: &Config) -> Self {
-        let leaders = Self {
-            leader: validated_leader(LEADER, &config.leader, DEFAULT_LEADER),
-            secondary: validated_leader(
+        Self {
+            leader: Leader::from_config(LEADER, &config.leader, DEFAULT_LEADER),
+            secondary: Leader::from_config(
                 SECONDARY_LEADER,
                 &config.secondary_leader,
                 DEFAULT_SECONDARY_LEADER,
             ),
-        };
-        if leaders.collide() {
-            log::warn!(
-                "leader ({}) and secondary_leader ({}) are the same modifiers; \
-                 bindings that differ only in which one they use will clash. \
-                 Set secondary_leader to something else.",
-                leaders.leader,
-                leaders.secondary
-            );
         }
-        leaders
-    }
-
-    /// Whether both placeholders resolve to the same modifier mask.
-    pub fn collide(&self) -> bool {
-        parse_modifiers(&self.leader) == parse_modifiers(&self.secondary)
     }
 
     /// Modifier mask of the leader, for the move/resize pointer bindings.
     pub fn leader_mask(&self) -> u32 {
-        parse_modifiers(&self.leader)
+        self.leader.mask
     }
 
     /// Replace the placeholders in a modifier string, e.g. with leader = "alt",
@@ -123,41 +143,12 @@ impl Leaders {
     pub fn resolve(&self, mods: &str) -> String {
         mods.split('+')
             .map(|part| match part.trim().to_lowercase().as_str() {
-                LEADER => self.leader.as_str(),
-                SECONDARY_LEADER => self.secondary.as_str(),
+                LEADER => self.leader.modifiers.as_str(),
+                SECONDARY_LEADER => self.secondary.modifiers.as_str(),
                 _ => part,
             })
             .collect::<Vec<_>>()
             .join("+")
-    }
-
-    fn resolve_all(&self, bindings: &mut [BindingConfig]) {
-        for b in bindings {
-            b.modifiers = self.resolve(&b.modifiers);
-        }
-    }
-}
-
-/// A leader must be one or more concrete modifiers joined by "+".
-fn parse_leader(value: &str) -> Result<u32, String> {
-    let mut mask = 0;
-    for part in value.split('+') {
-        let part = part.trim();
-        if part.is_empty() {
-            return Err("empty modifier".to_string());
-        }
-        mask |= modifier_bit(part).ok_or_else(|| format!("unknown modifier '{part}'"))?;
-    }
-    Ok(mask)
-}
-
-fn validated_leader(name: &str, value: &str, default: &str) -> String {
-    match parse_leader(value) {
-        Ok(_) => value.trim().to_string(),
-        Err(e) => {
-            log::error!("Invalid {name} = \"{value}\" ({e}); using \"{default}\"");
-            default.to_string()
-        }
     }
 }
 
@@ -426,9 +417,9 @@ pub fn builtin_i3_neo_resize_bindings() -> Vec<BindingConfig> {
 /// - The leader (Super by default) is the primary modifier (same as i3_neo).
 /// - Directions use standard HJKL (Vim) since physical_keys mode makes
 ///   this work regardless of active keyboard layout.
-/// - Notion-style chord prefix: Super+K enters a "frame command" submap
+/// - Notion-style chord prefix: Leader+K enters a "frame command" submap
 ///   for less-frequent operations (split, unsplit, tab switching).
-/// - Workspace switching uses Super+1..9 (unified, no Alt split).
+/// - Workspace switching uses Leader+1..9 (unified, no secondary-leader split).
 /// - Emphasis on the static tiling model: split/unsplit are prominent,
 ///   layout algorithms are absent.
 pub fn builtin_notion_bindings() -> Vec<BindingConfig> {
@@ -453,19 +444,19 @@ pub fn builtin_notion_bindings() -> Vec<BindingConfig> {
     bind(&mut b, "leader+shift", "l", "move", &["right"]);
 
     // ── Layout manipulation ──
-    // Super+s = split horizontal (mnemonic: "side-by-side")
+    // Leader+s = split horizontal (mnemonic: "side-by-side")
     bind(&mut b, "leader", "s", "split_horizontal", &[]);
-    // Super+v = split vertical
+    // Leader+v = split vertical
     bind(&mut b, "leader", "v", "split_vertical", &[]);
-    // Super+t = toggle split orientation
+    // Leader+t = toggle split orientation
     bind(&mut b, "leader", "t", "toggle_split", &[]);
-    // Super+Shift+t = toggle floating split
+    // Leader+Shift+t = toggle floating split
     bind(&mut b, "leader+shift", "t", "toggle_floating_split", &[]);
-    // Super+x = unsplit / remove empty frame (mnemonic: "x out")
+    // Leader+x = unsplit / remove empty frame (mnemonic: "x out")
     bind(&mut b, "leader", "x", "unsplit", &[]);
 
     // ── Tabbing ──
-    // Super+Tab / Super+Shift+Tab for tab cycling (very natural)
+    // Leader+Tab / Leader+Shift+Tab for tab cycling (very natural)
     bind(&mut b, "leader", "Tab", "next_tab", &[]);
     bind(&mut b, "leader+shift", "Tab", "prev_tab", &[]);
 
@@ -549,17 +540,94 @@ fn bind(out: &mut Vec<BindingConfig>, mods: &str, key: &str, action: &str, args:
     });
 }
 
-/// Get bindings for a profile, falling back to built-in defaults, with the
-/// config's `extra_bindings` applied on top.
+/// A binding with its modifiers as configured (placeholders intact) and as
+/// resolved to concrete modifiers.
+struct ResolvedBinding {
+    raw_modifiers: String,
+    binding: BindingConfig,
+}
+
+impl ResolvedBinding {
+    fn new(binding: &BindingConfig, leaders: &Leaders) -> Self {
+        let mut binding = binding.clone();
+        let raw_modifiers = std::mem::take(&mut binding.modifiers);
+        binding.modifiers = leaders.resolve(&raw_modifiers);
+        Self {
+            raw_modifiers,
+            binding,
+        }
+    }
+
+    fn mask(&self) -> u32 {
+        parse_modifiers(&self.binding.modifiers)
+    }
+}
+
+/// Whether two key names refer to the same key.
+fn same_key(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+        || keysym_from_name(a).is_some_and(|sym| keysym_from_name(b) == Some(sym))
+}
+
+/// Configured modifier parts, lowercased and sorted, so "shift+leader" and
+/// "Leader+Shift" compare equal.
+fn normalized_parts(mods: &str) -> Vec<String> {
+    let mut parts: Vec<String> = mods
+        .split('+')
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts
+}
+
+/// Two bindings that only clash because of what the leaders resolve to.
+#[derive(Debug, PartialEq, Eq)]
+struct LeaderClash {
+    mode: &'static str,
+    key: String,
+    resolved: String,
+    first: String,
+    second: String,
+}
+
+/// Find pairs of bindings that were configured with different modifiers
+/// (e.g. "leader+1" and "secondary_leader+1", or "leader+t" and
+/// "leader+shift+t") but resolve to the same modifier mask on the same key.
 ///
-/// The returned bindings have the `leader`/`secondary_leader` placeholders
-/// replaced by the concrete modifiers from `leaders`.
-pub fn get_profile_bindings(
-    config: &Config,
-    leaders: &Leaders,
-) -> (Vec<BindingConfig>, Vec<BindingConfig>) {
-    let (mut normal, mut resize) = if let Some(profile) =
-        config.profiles.get(&config.active_profile)
+/// Bindings whose configured modifiers were already identical are not
+/// reported: that duplication isn't caused by the leader settings.
+fn leader_clashes(mode: &'static str, list: &[ResolvedBinding]) -> Vec<LeaderClash> {
+    let mut clashes = Vec::new();
+    for (i, a) in list.iter().enumerate() {
+        for b in &list[i + 1..] {
+            if a.mask() == b.mask()
+                && same_key(&a.binding.key, &b.binding.key)
+                && normalized_parts(&a.raw_modifiers) != normalized_parts(&b.raw_modifiers)
+            {
+                clashes.push(LeaderClash {
+                    mode,
+                    key: a.binding.key.clone(),
+                    resolved: a.binding.modifiers.clone(),
+                    first: a.raw_modifiers.clone(),
+                    second: b.raw_modifiers.clone(),
+                });
+            }
+        }
+    }
+    clashes
+}
+
+/// Resolved bindings for both modes, plus clashes the leaders introduced.
+struct ProfileBindings {
+    normal: Vec<ResolvedBinding>,
+    resize: Vec<ResolvedBinding>,
+    clashes: Vec<LeaderClash>,
+}
+
+fn build_profile_bindings(config: &Config, leaders: &Leaders) -> ProfileBindings {
+    let (normal, mut resize) = if let Some(profile) = config.profiles.get(&config.active_profile)
         && !profile.bindings.is_empty()
     {
         // The active profile has custom bindings in config.
@@ -576,24 +644,58 @@ pub fn get_profile_bindings(
         resize = builtin_i3_neo_resize_bindings();
     }
 
-    leaders.resolve_all(&mut normal);
-    leaders.resolve_all(&mut resize);
+    let resolve = |list: &[BindingConfig]| -> Vec<ResolvedBinding> {
+        list.iter()
+            .map(|b| ResolvedBinding::new(b, leaders))
+            .collect()
+    };
+    let mut normal = resolve(&normal);
+    let resize = resolve(&resize);
 
     // Compare resolved modifiers, so "super+x" and "leader+x" replace each
     // other whenever the leader is super.
     for extra in &config.extra_bindings {
-        let mut extra = extra.clone();
-        extra.modifiers = leaders.resolve(&extra.modifiers);
-        let mods = parse_modifiers(&extra.modifiers);
-        let extra_sym = keysym_from_name(&extra.key);
-        normal.retain(|b| {
-            let same_key = b.key.eq_ignore_ascii_case(&extra.key)
-                || (extra_sym.is_some() && keysym_from_name(&b.key) == extra_sym);
-            !(same_key && parse_modifiers(&b.modifiers) == mods)
-        });
+        let extra = ResolvedBinding::new(extra, leaders);
+        let mods = extra.mask();
+        normal.retain(|b| !(same_key(&b.binding.key, &extra.binding.key) && b.mask() == mods));
         normal.push(extra);
     }
-    (normal, resize)
+
+    let mut clashes = leader_clashes("normal", &normal);
+    clashes.extend(leader_clashes("resize", &resize));
+    ProfileBindings {
+        normal,
+        resize,
+        clashes,
+    }
+}
+
+/// Get bindings for a profile, falling back to built-in defaults, with the
+/// config's `extra_bindings` applied on top.
+///
+/// The returned bindings have the `leader`/`secondary_leader` placeholders
+/// replaced by the concrete modifiers from `leaders`. Bindings that the
+/// leader settings make indistinguishable are logged as a warning.
+pub fn get_profile_bindings(
+    config: &Config,
+    leaders: &Leaders,
+) -> (Vec<BindingConfig>, Vec<BindingConfig>) {
+    let built = build_profile_bindings(config, leaders);
+    for c in &built.clashes {
+        log::warn!(
+            "{} bindings \"{}\" and \"{}\" on key {} both resolve to \"{}\" with \
+             leader = \"{}\", secondary_leader = \"{}\"; choose leaders that keep them apart",
+            c.mode,
+            c.first,
+            c.second,
+            c.key,
+            c.resolved,
+            config.leader,
+            config.secondary_leader,
+        );
+    }
+    let strip = |list: Vec<ResolvedBinding>| list.into_iter().map(|r| r.binding).collect();
+    (strip(built.normal), strip(built.resize))
 }
 
 #[cfg(test)]
@@ -824,29 +926,101 @@ mod tests {
         assert_eq!(c[0].action, "spawn");
     }
 
-    #[test]
-    fn colliding_leaders_are_detected() {
-        assert!(!Leaders::default().collide());
+    fn clashes(toml_str: &str) -> Vec<LeaderClash> {
+        let cfg = config(toml_str);
+        build_profile_bindings(&cfg, &Leaders::from_config(&cfg)).clashes
+    }
 
-        let same = config(
+    #[test]
+    fn default_leaders_cause_no_clashes() {
+        assert_eq!(clashes(r#"active_profile = "i3_neo""#), []);
+        assert_eq!(clashes(r#"active_profile = "notion""#), []);
+    }
+
+    #[test]
+    fn same_leaders_clash_only_where_secondary_leader_is_used() {
+        // The issue's config: notion never uses secondary_leader, so leaving
+        // it at its "alt" default next to leader = "alt" is fine.
+        assert_eq!(
+            clashes(
+                r#"
+                active_profile = "notion"
+                leader = "alt"
+                "#
+            ),
+            []
+        );
+
+        // i3_neo's second workspace bank lands on the primary one.
+        let found = clashes(
             r#"
+            active_profile = "i3_neo"
             leader = "alt"
             "#,
         );
-        assert!(Leaders::from_config(&same).collide());
+        assert!(
+            found.iter().any(|c| c.mode == "normal"
+                && c.key == "1"
+                && c.first == "leader"
+                && c.second == "secondary_leader"),
+            "{found:?}"
+        );
 
-        let reordered = config(
+        // Different spelling, same mask.
+        let found = clashes(
             r#"
+            active_profile = "i3_neo"
             leader = "ctrl+alt"
             secondary_leader = "Alt+Control"
             "#,
         );
-        assert!(Leaders::from_config(&reordered).collide());
+        assert!(!found.is_empty());
+    }
+
+    #[test]
+    fn shift_in_leader_collapses_shifted_pairs() {
+        let found = clashes(
+            r#"
+            active_profile = "notion"
+            leader = "ctrl+shift"
+            "#,
+        );
+        assert!(
+            found
+                .iter()
+                .any(|c| c.key == "t" && c.first == "leader" && c.second == "leader+shift"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn identical_configured_duplicates_are_not_leader_clashes() {
+        // i3_neo's resize mode lists leader+r -> exit_resize_mode twice; that
+        // is not something the leader settings caused.
+        let cfg = config(r#"active_profile = "i3_neo""#);
+        let built = build_profile_bindings(&cfg, &Leaders::from_config(&cfg));
+        let exits = built
+            .resize
+            .iter()
+            .filter(|b| b.binding.key == "r" && b.binding.action == "exit_resize_mode")
+            .count();
+        assert_eq!(exits, 2);
+        assert_eq!(built.clashes, []);
     }
 
     #[test]
     fn invalid_leaders_fall_back_to_defaults() {
-        for bad in ["hyper", "", "ctrl+", "leader", "secondary_leader+shift"] {
+        // "mod2" is NumLock: River can't bind it and would strip it to no
+        // modifier at all, so it must be rejected rather than accepted.
+        for bad in [
+            "hyper",
+            "",
+            "ctrl+",
+            "leader",
+            "secondary_leader+shift",
+            "mod2",
+            "super+mod2",
+        ] {
             let cfg = Config {
                 leader: bad.to_string(),
                 secondary_leader: bad.to_string(),
@@ -861,11 +1035,22 @@ mod tests {
     }
 
     #[test]
+    fn valid_leaders_have_a_nonzero_bindable_mask() {
+        for good in ["super", "alt", "ctrl", "mod3", "mod5", "ctrl+alt", "Logo"] {
+            let leader = Leader::parse(good).unwrap();
+            assert_ne!(leader.mask, 0, "{good}");
+            assert_eq!(leader.mask & (modifiers::CAPS_LOCK | modifiers::MOD2), 0);
+        }
+    }
+
+    #[test]
     fn resolve_only_replaces_placeholder_parts() {
-        let leaders = Leaders {
-            leader: "alt".to_string(),
-            secondary: "super".to_string(),
-        };
+        let leaders = Leaders::from_config(&config(
+            r#"
+            leader = "alt"
+            secondary_leader = "super"
+            "#,
+        ));
         assert_eq!(leaders.resolve("Leader+Shift"), "alt+Shift");
         assert_eq!(leaders.resolve("secondary_leader"), "super");
         assert_eq!(leaders.resolve("ctrl+shift"), "ctrl+shift");
