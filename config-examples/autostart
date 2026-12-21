@@ -16,8 +16,10 @@ if [ -n "$WAYLAND_DISPLAY" ]; then
 
     # ── Monitor configuration ──
     # notion-river itself manages monitor layout via
-    # wlr-output-management-unstable-v1. Use `wdisplays` for session-local
-    # edits and run `notion-ctl save-monitors` to persist them for reconnect.
+    # wlr-output-management-unstable-v1. Use `wdisplays-rs`
+    # (https://github.com/Marenz/wdisplays-rs) or `wdisplays` for
+    # session-local edits and run `notion-ctl save-monitors` to persist them
+    # for reconnect.
     # Do NOT run kanshi or another wlr-output-management client.
 
     # ── Volume OSD ──
