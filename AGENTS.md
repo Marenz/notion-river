@@ -61,6 +61,9 @@ workspace) stays stale/blank indefinitely; the patch retries via a per-output
 timer (50ms → 1s backoff). Symptom without it: `output commit failed for DP-x`
 in `~/.xsession-errors` and a blank monitor; workaround `wlr-randr --output
 DP-x --off` then `--on` with its mode/pos/transform/scale.
+Reported upstream as [river#1586](https://codeberg.org/river/river/issues/1586);
+drop the patch once River retries failed commits itself. River forbids
+AI/LLM-written issues and comments, so agents must not post there.
 
 The `start-river` script sets XKB layout (de/neo), Wayland env vars, and execs River.
 
