@@ -105,7 +105,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 - `waybar` for status bar
 - `foot` or another Wayland terminal
 - `rofi` for the unified window/app launcher
-- `wdisplays` (optional) for one-shot interactive monitor layout edits — notion-river itself owns and remembers the layout via `wlr-output-management-unstable-v1`. Do **not** run kanshi or another wlr-output-management client alongside notion-river.
+- [wdisplays-rs](https://github.com/Marenz/wdisplays-rs) (optional, our Rust port of `wdisplays`; plain `wdisplays` works too) for interactive monitor layout edits — notion-river itself owns and remembers the layout via `wlr-output-management-unstable-v1`. Do **not** run kanshi or another wlr-output-management client alongside notion-river.
 
 ### Install
 
@@ -216,10 +216,19 @@ Behaviour:
 
 - At startup or after reconnecting monitors, a saved profile is restored once
   the outputs settle. With no saved profile, the current layout is left alone.
-- Live changes from `wdisplays` or another output-management client are kept
-  for the session. Run `notion-ctl save-monitors` to use them on reconnect.
+- Live changes from `wdisplays-rs`, `wdisplays` or another output-management
+  client are kept for the session. Run `notion-ctl save-monitors` to use them
+  on reconnect.
 - Suspend/resume preserves layout — the EDID set doesn't change, so no apply
   is triggered.
+
+For interactive edits use [wdisplays-rs](https://github.com/Marenz/wdisplays-rs),
+our Rust/GTK port of wdisplays: drag live monitor previews, try a scale or
+rotation, and keep it only if it looks right (changes revert after a 15-second
+trial unless confirmed). Packages install it as `wdisplays-rs`, alongside
+upstream `wdisplays`. Being a one-shot editor rather than a daemon, it doesn't
+fight notion-river: notion-river keeps its edits for the session, and
+`notion-ctl save-monitors` makes them the saved profile.
 
 Do not run kanshi or another wlr-output-management client; two clients
 fighting over the same protocol breaks layout persistence.
