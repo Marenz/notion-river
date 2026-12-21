@@ -6,7 +6,7 @@ use wayland_client::{Proxy, QueueHandle};
 use wayland_client::protocol::{wl_compositor::WlCompositor, wl_shm::WlShm};
 
 use crate::actions::Action;
-use crate::bindings::{get_profile_bindings, parse_all_bindings, Binding};
+use crate::bindings::{get_profile_bindings, parse_all_bindings, Binding, Leaders};
 use crate::config::Config;
 use crate::decorations::{DecorationManager, EmptyFrameManager};
 use crate::layout::{FloatRect, FrameId, Rect, WindowRef};
@@ -122,6 +122,9 @@ pub struct WindowManager {
     pub normal_bindings: Vec<Binding>,
     /// Resize mode bindings.
     pub resize_bindings: Vec<Binding>,
+    /// Modifier mask for the move (LMB) / resize (RMB) pointer bindings:
+    /// the configured leader. Fixed at startup, like the key bindings.
+    pub pointer_modifiers: u32,
     /// Decoration manager for tab bars.
     pub decorations: DecorationManager,
     /// Empty frame indicator manager.
@@ -337,7 +340,8 @@ pub enum SeatOp {
 
 impl WindowManager {
     pub fn new(config: Config) -> Self {
-        let (normal_cfgs, resize_cfgs) = get_profile_bindings(&config);
+        let leaders = Leaders::from_config(&config);
+        let (normal_cfgs, resize_cfgs) = get_profile_bindings(&config, &leaders);
         let physical = config.general.physical_keys;
         let layout_idx = config.general.physical_layout_index;
 
@@ -369,6 +373,7 @@ impl WindowManager {
             mode: InputMode::Normal,
             normal_bindings,
             resize_bindings,
+            pointer_modifiers: leaders.leader_mask(),
             decorations: DecorationManager::new(),
             empty_frames: EmptyFrameManager::new(),
             saved_state,
@@ -1463,10 +1468,11 @@ impl WindowManager {
                 const BTN_LEFT: u32 = 0x110;
                 const BTN_RIGHT: u32 = 0x111;
 
-                // Use Super (Mod4) for Super+LMB move / Super+RMB resize rather
-                // than inferring from normal_bindings[0] (which could be an
-                // unmodified media key in a custom profile).
-                let pointer_mods = Modifiers::Mod4;
+                // Use the configured leader (Super by default) for
+                // Leader+LMB move / Leader+RMB resize rather than inferring
+                // from normal_bindings[0] (which could be an unmodified media
+                // key in a custom profile).
+                let pointer_mods = Modifiers::from_bits_truncate(self.pointer_modifiers);
 
                 let move_proxy =
                     seat.proxy
