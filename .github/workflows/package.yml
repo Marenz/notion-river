@@ -130,7 +130,7 @@ jobs:
            implements static tiling from the Notion WM. The screen layout is a
            persistent wireframe of frames that exist independently of windows.
            .
-           Requires the River compositor 0.4.7 to be installed separately.
+           Requires the River compositor 0.5.1 to be installed separately.
           EOF
 
           # Remove leading whitespace from heredoc

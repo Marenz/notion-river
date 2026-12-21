@@ -1,12 +1,12 @@
 Name:           river
-Version:        0.4.7
+Version:        0.5.1
 Release:        1%{?dist}
 Summary:        Dynamic tiling Wayland compositor
 
 License:        GPLv3+
 URL:            https://codeberg.org/river/river
 
-# River 0.4.7 requires zig 0.16, which openSUSE does not package (Tumbleweed and
+# River 0.5.1 requires zig 0.16, which openSUSE does not package (Tumbleweed and
 # OBS devel:languages:zig both stop at 0.15.2). There is therefore no zig
 # BuildRequires: point %{zig} at an upstream toolchain instead, e.g.
 #   rpmbuild --define 'zig %{_builddir}/../zig-0.16.0/zig' ...
@@ -38,7 +38,7 @@ cd vendor/river
 %{zig} build -Doptimize=ReleaseSafe -Dxwayland
 
 %install
-# River 0.4.x has no riverctl; configuration moved to the window management
+# River 0.4+ has no riverctl; configuration moved to the window management
 # protocol, which notion-river implements.
 install -Dm755 vendor/river/zig-out/bin/river %{buildroot}%{_bindir}/river
 
