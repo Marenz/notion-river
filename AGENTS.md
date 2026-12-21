@@ -99,6 +99,41 @@ WAYLAND_DISPLAY=wayland-1 XKB_DEFAULT_LAYOUT=de XKB_DEFAULT_VARIANT=neo \
 WAYLAND_DISPLAY=wayland-2 foot &
 ```
 
+## README, Release Notes and Releases
+
+Every PR keeps the user-facing docs true **in the same PR**; never leave it for later.
+
+- **README.md**: update it whenever a change is visible to users: keybindings and
+  actions, config keys, `notion-ctl` commands and IPC, mouse behaviour,
+  requirements, install/packaging steps, River version. New config keys also go
+  into `config.example.toml`, new `notion-ctl` commands into
+  `completions/notion-ctl.fish`. Before opening a PR, grep the README for
+  anything the change makes wrong.
+- **RELEASE_NOTES.md**: collects the notes for the *next* release. Add an entry
+  for every user-visible change, written for users (what changed, what to do),
+  not a commit list. Use the template sections: Summary, Upgrading (anything
+  users must change: config, bindings, River version), New Features, Bug Fixes.
+- **Enforcement**: the `Release Notes Check` workflow
+  (`.github/workflows/release-notes-check.yml`, same setup as frequenz-floss SDK
+  repos via `brettcannon/check-for-changed-files`) fails a PR that touches
+  shipped files (`src/`, `Cargo.toml`, `vendor/river`, `patches/`, specs,
+  `debian/`, session/desktop files, example configs, completions) without
+  touching `RELEASE_NOTES.md`. For changes with nothing to tell users
+  (refactors, tests, CI), apply the `cmd:skip-release-notes` label instead.
+  There is no automatic README check; that part is on the author and reviewer.
+
+**Release procedure:**
+
+1. Check `RELEASE_NOTES.md` covers everything since the last tag
+   (`git log vX.Y.Z..master`) and write the Summary.
+2. Bump `version` in `Cargo.toml` (`cargo build` updates `Cargo.lock`), run
+   the tests, commit `Bump version to X.Y.Z`, tag `vX.Y.Z`, push both.
+3. The CI `GitHub Release` job publishes `RELEASE_NOTES.md` from the tag as the
+   release body, with GitHub's generated PR list appended; `Package` attaches
+   the `.rpm`/`.deb`. Do not create the release by hand (that skips the notes).
+4. After the release exists, reset `RELEASE_NOTES.md` from
+   `.github/RELEASE_NOTES.template.md` in a follow-up commit.
+
 ## Architecture
 
 - `src/main.rs` — entry point, Wayland connection, event loop, signal handler, log file setup
