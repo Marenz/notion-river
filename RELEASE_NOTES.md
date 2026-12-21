@@ -1,0 +1,28 @@
+# notion-river Release Notes
+
+## Summary
+
+<!-- Here goes a general summary of what this release is about -->
+
+The bundled River compositor moves to v0.5.1, which keeps our fix for monitors staying blank after a dock hotplug.
+
+## Upgrading
+
+<!-- Here goes notes on how to upgrade from previous versions, including config changes, removed or renamed bindings and actions, and required River versions -->
+
+- The `.rpm` now ships River v0.5.1 (was v0.4.7), still with `patches/river/0001` applied. notion-river itself needs no changes and still runs on River 0.4.7.
+- The `.deb` does not bundle River. Install River 0.5.1 (built with Zig 0.16) separately.
+
+## New Features
+
+<!-- Here goes the main new features and examples or instructions on how to use them -->
+
+- River v0.5.1 brings layer-shell surfaces (waybar, rofi) that are configured until they unmap, `configure_bounds` actually sent to windows, and keyboard modifiers sent to the window under the pointer (Ctrl+scroll zooms an unfocused window).
+- The README points to [wdisplays-rs](https://github.com/Marenz/wdisplays-rs) for interactive monitor layout edits.
+
+## Bug Fixes
+
+<!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+- River v0.5.1 works around a wlroots race that sometimes kept Xwayland clients (e.g. Steam) from opening, and fixes a crash when an output is removed during screen capture.
+- A failed output commit (EBUSY from DRM during dock hotplug or resume) no longer leaves a monitor blank: the bundled River retries rendering with a short backoff. Reported upstream as [river#1586](https://codeberg.org/river/river/issues/1586).
