@@ -103,7 +103,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 - [River](https://codeberg.org/river/river) 0.4.x+ (uses `river-window-management-v1` protocol)
 - Rust 1.85+ (Edition 2024)
 - `waybar` for status bar
-- `foot` or another Wayland terminal
+- A Wayland terminal: [contour](https://github.com/contour-terminal/contour) (the default when `commands.terminal` is unset) or [foot](https://codeberg.org/dnkl/foot) (what the packages recommend, as it is in every distro); any other works too
 - `rofi` for the unified window/app launcher
 - `wdisplays` (optional) for one-shot interactive monitor layout edits — notion-river itself owns and remembers the layout via `wlr-output-management-unstable-v1`. Do **not** run kanshi or another wlr-output-management client alongside notion-river.
 
@@ -237,7 +237,7 @@ gap = 4
 border_width = 2
 
 [commands]
-terminal = "foot"
+terminal = "contour"   # or "foot", or any other terminal command
 launcher = ["notion-rofi-launch"]
 
 [appearance]
