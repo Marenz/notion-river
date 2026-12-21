@@ -388,3 +388,118 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
     })
     .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Read};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// IPC state writing to a private file, never the live
+    /// `$XDG_RUNTIME_DIR/notion-river-workspaces`.
+    fn test_ipc(tag: &str) -> IpcState {
+        let dir = std::env::temp_dir().join(format!(
+            "notion-river-ipc-test-{}-{tag}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        IpcState {
+            path: dir.join("notion-river-workspaces"),
+            last_json: String::new(),
+            last_state_key: String::new(),
+            subscribers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn workspaces() -> WorkspaceManager {
+        WorkspaceManager::new(&crate::config::Config::default().workspaces, 0.5)
+    }
+
+    /// Register a subscriber the way the control socket does (non-blocking
+    /// WM side) and return the client end.
+    fn subscribe(ipc: &IpcState) -> UnixStream {
+        let (wm_side, client) = UnixStream::pair().unwrap();
+        wm_side.set_nonblocking(true).unwrap();
+        ipc.subscribers.lock().unwrap().push(Subscriber {
+            stream: wm_side,
+            kind: SubscriptionKind::AllWorkspaces,
+            last_json: String::new(),
+        });
+        client
+    }
+
+    /// Fill the subscriber's socket buffer, as a client that never reads would.
+    fn fill_buffer(ipc: &IpcState, index: usize) {
+        let subs = ipc.subscribers.lock().unwrap();
+        let mut stream = &subs[index].stream;
+        let chunk = [b'x'; 4096];
+        loop {
+            match stream.write(&chunk) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) => panic!("unexpected error filling buffer: {e}"),
+            }
+        }
+    }
+
+    /// Run `update` on another thread and fail instead of hanging forever if
+    /// it blocks.
+    fn update_within_deadline(ipc: IpcState, ws: WorkspaceManager) -> (IpcState, WorkspaceManager) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ipc = ipc;
+            ipc.update(&ws, &AppearanceConfig::default());
+            let _ = tx.send((ipc, ws));
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("IpcState::update blocked on a subscriber")
+    }
+
+    fn read_line(client: &mut UnixStream) -> String {
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while client.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+            buf.push(byte[0]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn stalled_subscriber_does_not_block_updates_or_other_clients() {
+        let ipc = test_ipc("stalled");
+        let _stalled_client = subscribe(&ipc); // never read
+        let mut healthy = subscribe(&ipc);
+        fill_buffer(&ipc, 0);
+
+        let (ipc, mut ws) = update_within_deadline(ipc, workspaces());
+        assert_eq!(
+            ipc.subscribers.lock().unwrap().len(),
+            1,
+            "the stalled subscriber must be dropped"
+        );
+        let first = read_line(&mut healthy);
+        assert!(first.starts_with('{'), "healthy subscriber got {first:?}");
+
+        // Later updates keep reaching the remaining subscriber.
+        ws.focused_workspace = ws.workspaces[1].id;
+        let (ipc, _) = update_within_deadline(ipc, ws);
+        let second = read_line(&mut healthy);
+        assert!(second.starts_with('{') && second != first, "{second:?}");
+        assert_eq!(ipc.subscribers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disconnected_subscriber_is_dropped() {
+        let ipc = test_ipc("disconnected");
+        drop(subscribe(&ipc));
+        let mut healthy = subscribe(&ipc);
+
+        let (ipc, _) = update_within_deadline(ipc, workspaces());
+        assert_eq!(ipc.subscribers.lock().unwrap().len(), 1);
+        assert!(read_line(&mut healthy).starts_with('{'));
+    }
+}
