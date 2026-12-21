@@ -27,6 +27,16 @@ pub struct Config {
     /// Which keybinding profile to use.
     pub active_profile: String,
 
+    /// Modifier(s) that the `leader` placeholder in binding modifiers stands
+    /// for, e.g. "super" or "alt" (or a combination like "ctrl+alt"). The
+    /// built-in profiles use it for every primary binding, and the move/resize
+    /// pointer bindings follow it.
+    pub leader: String,
+
+    /// Modifier(s) that the `secondary_leader` placeholder stands for. The
+    /// built-in i3_neo profile uses it for its second workspace bank.
+    pub secondary_leader: String,
+
     /// Bindings added on top of the active profile (built-in or custom).
     /// An entry with the same modifiers and key replaces the profile's binding.
     #[serde(default)]
@@ -181,7 +191,8 @@ pub struct ProfileConfig {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct BindingConfig {
-    /// Modifier keys: "super", "alt", "shift", "ctrl" (combined with +).
+    /// Modifier keys: "super", "alt", "shift", "ctrl" (combined with +), plus
+    /// the placeholders "leader" and "secondary_leader" (see `Config::leader`).
     pub modifiers: String,
     /// Key name (xkb keysym name, e.g. "space", "1", "Return").
     pub key: String,
@@ -356,6 +367,8 @@ impl Default for Config {
             winprops: Vec::new(),
             profiles: HashMap::new(),
             active_profile: "i3_neo".to_string(),
+            leader: crate::bindings::DEFAULT_LEADER.to_string(),
+            secondary_leader: crate::bindings::DEFAULT_SECONDARY_LEADER.to_string(),
             extra_bindings: Vec::new(),
             appearance: AppearanceConfig::default(),
         }

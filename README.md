@@ -284,6 +284,30 @@ args = ["dictate", "toggle"]
 
 An entry with the same modifiers and key replaces the profile's binding.
 
+### Leader keys
+
+The built-in profiles don't hardcode `Super` and `Alt`: they bind against two
+placeholders, set at the top level of the config (before any `[section]`):
+
+```toml
+leader = "alt"              # default "super"
+secondary_leader = "super"  # default "alt"
+```
+
+`leader` is the primary modifier of every built-in binding and of the
+`Super+drag` mouse bindings; `secondary_leader` is the `Alt` bank of the
+`i3_neo` profile. Either may be a combination such as `"ctrl+alt"`, which is
+handy in a nested session where the outer WM already owns `Super`. Only
+modifiers River can bind are accepted (`super`, `alt`, `ctrl`, `shift`, `mod3`,
+`mod5`); an invalid value falls back to the default. If the chosen leaders make
+two bindings indistinguishable, a warning names them: e.g. the same modifier for
+both leaders under `i3_neo`, or a leader containing `shift`, which merges each
+`Leader+key` with its `Leader+Shift+key` counterpart. The placeholders also work in `extra_bindings` and custom profiles
+(`modifiers = "leader+shift"`). Changes take effect when notion-river restarts.
+
+The tables below show the defaults: read `Super` as the leader and `Alt` as the
+secondary leader.
+
 ### `notion` profile (Vim-style)
 
 | Binding | Action |
