@@ -6,7 +6,7 @@
 # launch the app if it is not open.
 #
 # This replaces rofi's combi mode, which would normally merge the window and
-# drun modi. River v0.4.7 exposes a list-only ext-foreign-toplevel protocol and
+# drun modi. River (v0.4.7 through at least v0.5.1) exposes a list-only ext-foreign-toplevel protocol and
 # a partial wlr-foreign-toplevel protocol that ignores activation requests;
 # rofi prefers the latter, so its built-in window modi can enumerate but not
 # focus windows. Routing focus through notion-ctl is the supported path, and

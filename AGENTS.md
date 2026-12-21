@@ -22,19 +22,22 @@ After installing, press `Super+Shift+R` inside River to restart the WM with the 
 ### Native (from TTY / login manager)
 
 River is pinned as the `vendor/river` submodule and built with XWayland support.
-The current pin is v0.4.7, which requires Zig 0.16 and wlroots 0.20. openSUSE
+The current pin is v0.5.1, which requires Zig 0.16 and wlroots 0.20. openSUSE
 Tumbleweed and OBS currently stop at Zig 0.15.2, so the verified upstream Zig
-0.16.0 release lives at `~/.local/opt/zig-0.16.0`; do not replace the distro
-Zig on PATH globally.
+0.16.0 release lives at `~/.local/opt/zig-x86_64-linux-0.16.0`; do not replace
+the distro Zig on PATH globally. River v0.5.2 only moves to Zig 0.17.1 (no
+functional changes); bumping past v0.5.1 means updating the toolchain here, in
+CI and in both specs.
 
 ```sh
-PATH="$HOME/.local/opt/zig-0.16.0:$PATH" \
+PATH="$HOME/.local/opt/zig-x86_64-linux-0.16.0:$PATH" \
   zig build -Doptimize=ReleaseSafe -Dxwayland # from vendor/river
 cp -f vendor/river/zig-out/bin/river ~/.local/bin/
 ```
 
-`~/repos/river` is a separate upstream development checkout and is not used by
-the running session. The package-installed `/usr/bin/river` may also be stale;
+`~/repos/river` is a separate upstream development checkout with local
+experiments; never install from it (until 2026-12-21 a June build from it,
+`0.5.0-dev.75+d4fef52` without our patch, was the live `~/.local/bin/river`). The package-installed `/usr/bin/river` may also be stale;
 `~/.local/bin/start-river` prepends `~/.local/bin` so the coherent user-local
 River/notion-river pair wins after the next session start. Verify the running
 binary with `readlink /proc/$(pgrep -x river)/exe` and `river -version`.
@@ -62,6 +65,27 @@ DP-x --off` then `--on` with its mode/pos/transform/scale.
 The `start-river` script sets XKB layout (de/neo), Wayland env vars, and execs River.
 
 The init script (`~/.config/river/init`) starts waybar, nm-applet, keepassxc, and runs notion-river in a restart loop that restarts after crashes but stops when notion-river exits 3 (another instance is running) or River is gone. notion-river itself owns monitor configuration (mode/scale/position/transform) via `wlr-output-management-unstable-v1`; no kanshi or external tool is involved. wp_viewporter protocol handles fractional scaling.
+
+### Headless testing (no display needed)
+
+Run the pair against wlroots' headless backend, e.g. to smoke-test a River bump.
+**Use `--unshare-pid` and never clean up with `pkill river` / `pkill
+notion-river`**: those names match the live session's processes, and killing
+them ends the desktop session (happened 2026-12-21). Kill the sandbox instead.
+
+```sh
+bwrap --dev-bind / / --unshare-pid --die-with-parent --tmpfs /tmp \
+  --setenv XDG_RUNTIME_DIR /tmp/rt --setenv XDG_CONFIG_HOME /tmp/cfg \
+  --setenv WLR_BACKENDS headless --setenv WLR_RENDERER pixman \
+  --setenv WLR_HEADLESS_OUTPUTS 2 --unsetenv WAYLAND_DISPLAY --unsetenv DISPLAY \
+  bash -c 'mkdir -m700 -p /tmp/rt /tmp/cfg
+    vendor/river/zig-out/bin/river -no-xwayland -c target/release/notion-river &
+    sleep 4; export WAYLAND_DISPLAY=wayland-1; foot -e sleep 30 & sleep 3
+    target/release/notion-ctl list-windows; cat /tmp/notion-river.log'
+```
+
+The private `/tmp` keeps the live `/tmp/notion-river.log` and sockets intact;
+when `bash` exits, `--unshare-pid` takes the whole sandbox down with it.
 
 ### Nested testing (inside X11)
 
@@ -175,7 +199,7 @@ WAYLAND_DISPLAY=wayland-2 foot &
   name, comment, and translated app names in each row's hidden `meta` field.
   Matching display names alone loses searches such as `pavu` for Volume Control.
 
-- RPM CI must install Zig 0.16.0 explicitly for River v0.4.7 and pass its full
+- RPM CI must install Zig 0.16.0 explicitly for River v0.5.1 and pass its full
   path through `rpmbuild --define "zig ..."`; Tumbleweed's distro Zig is older.
   Use the checksum-pinned upstream archive inside the container: setup-zig's
   PATH handling can leave subsequent steps unable to find even `sh` there.
@@ -205,7 +229,7 @@ WAYLAND_DISPLAY=wayland-2 foot &
 - XWayland support requires rebuilding River with `-Dxwayland`. Some apps (Steam) need it.
 - Monitor configuration is **fully owned by notion-river**. Do **not** install kanshi or any external `wlr-output-management` client. Two clients fighting over the same protocol = the layout-loss-on-replug bug we spent over a month chasing. Use `wdisplays` for one-shot interactive edits — notion-river observes the result and saves it.
 - **rofi on the wrong monitor**: notion-river advertises every output at position `0,0` to layer-shell clients, so rofi-wayland cannot place itself by coordinates and always opens on the same output. Target the focused output **by name** with `-m <output>` (rofi-wayland accepts output names). `notion-rofi-launch` resolves it from `notion-ctl list-workspaces`. Negative `-m` indices (`-1` focused-monitor etc.) do not reliably follow notion-river focus.
-- **rofi must use the custom script-modi, not its built-in window modi**: River v0.4.7 advertises both `ext-foreign-toplevel-list-v1` and a deliberately partial `zwlr_foreign_toplevel_manager_v1`. The ext protocol cannot activate windows; the wlr subset ignores activation requests. rofi binds both, destroys the ext object, and keeps wlr, so its built-in window list displays entries but silently fails to focus them. `notion-rofi-launch` uses `notion-rofi-window-mode`, which owns one combined window+app list and routes focus through `notion-ctl`; this works with stock rofi and binds neither foreign-toplevel protocol. Do not put the script-modi inside `combi`: rofi swallows its selection callback.
+- **rofi must use the custom script-modi, not its built-in window modi**: River (v0.4.7 through at least v0.5.1) advertises both `ext-foreign-toplevel-list-v1` and a deliberately partial `zwlr_foreign_toplevel_manager_v1`. The ext protocol cannot activate windows; the wlr subset ignores activation requests. rofi binds both, destroys the ext object, and keeps wlr, so its built-in window list displays entries but silently fails to focus them. `notion-rofi-launch` uses `notion-rofi-window-mode`, which owns one combined window+app list and routes focus through `notion-ctl`; this works with stock rofi and binds neither foreign-toplevel protocol. Do not put the script-modi inside `combi`: rofi swallows its selection callback.
 - **RPM ships `/usr/bin/river`**: `notion-river.spec` builds the pinned River and must list it as a regular file. Until 0.7.3 it was `%ghost` (left over from when the River build was optional), so the RPM never installed River and a stale `/usr/bin/river` from older packages survived upgrades. The `.deb` still does not bundle River.
 - **`gtk-launch` and IDs ending in `.desktop`**: `gtk-launch` appends `.desktop` only when the argument lacks that suffix, so `gtk-launch org.telegram.desktop` fails with "no such application". `notion-rofi-window-mode` therefore always passes `<desktop-id>.desktop`.
 - **`commands.launcher` is read once at startup** (`window_actions.rs` clones `self.config.commands.launcher`), not hot-reloaded. After editing the launcher line, restart notion-river (`Super+Shift+R`) for it to take effect.
