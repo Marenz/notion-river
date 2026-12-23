@@ -307,7 +307,11 @@ secondary_leader = "super"  # default "alt"
 ```
 
 *(Existing configs with `active_profile`, `leader`, or `secondary_leader` at
-the top level before the first `[section]` still work as a fallback.)*
+the top level before the first `[section]` still work as a fallback. The old
+pitfall remains for that style: TOML assigns a bare key to the table above it,
+so a top-level key written after e.g. `[general]` becomes part of `[general]`
+and is ignored without a warning. Moving the keys into `[bindings]` avoids
+this.)*
 
 `leader` is the primary modifier of every built-in binding and of the
 `Super+drag` mouse bindings; `secondary_leader` is the `Alt` bank of the

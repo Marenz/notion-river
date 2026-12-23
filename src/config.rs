@@ -715,6 +715,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_root_keys_after_a_section_are_silently_ignored() {
+        // Pins the known TOML pitfall that [bindings] exists to avoid: a bare
+        // key after a table header belongs to that table, so these land in
+        // [general] (which ignores unknown keys) and never reach the legacy
+        // fallback. If this ever starts warning or erroring, update the
+        // README note on legacy top-level keys.
+        let toml_str = r#"
+            [general]
+            gap = 8
+            active_profile = "notion"
+            leader = "alt"
+            secondary_leader = "super"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.general.gap, 8);
+        assert_eq!(cfg.active_profile(), DEFAULT_PROFILE);
+        assert_eq!(cfg.leader(), crate::bindings::DEFAULT_LEADER);
+        assert_eq!(cfg.secondary_leader(), crate::bindings::DEFAULT_SECONDARY_LEADER);
+    }
+
+    #[test]
     fn bindings_section_overrides_root_fallback_per_key() {
         // Explicit default in [bindings] ("super") must still beat a non-default
         // root fallback ("alt"), while keys omitted from [bindings] inherit root
