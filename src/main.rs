@@ -164,7 +164,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     log::info!(
         "Connected to River. Profile: '{}', physical_keys: {}",
-        app_data.wm.config.active_profile,
+        app_data.wm.config.active_profile(),
         app_data.wm.config.general.physical_keys
     );
 

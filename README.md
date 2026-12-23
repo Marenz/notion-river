@@ -236,6 +236,7 @@ fighting over the same protocol breaks layout persistence.
 2. **WM config** at `~/.config/notion-river/config.toml`:
 
 ```toml
+[bindings]
 active_profile = "notion"
 
 [general]
@@ -296,12 +297,17 @@ An entry with the same modifiers and key replaces the profile's binding.
 ### Leader keys
 
 The built-in profiles don't hardcode `Super` and `Alt`: they bind against two
-placeholders, set at the top level of the config (before any `[section]`):
+placeholders, configured under `[bindings]` (anywhere in `config.toml`):
 
 ```toml
+[bindings]
+active_profile = "notion"   # default "i3_neo"
 leader = "alt"              # default "super"
 secondary_leader = "super"  # default "alt"
 ```
+
+*(Existing configs with `active_profile`, `leader`, or `secondary_leader` at
+the top level before the first `[section]` still work as a fallback.)*
 
 `leader` is the primary modifier of every built-in binding and of the
 `Super+drag` mouse bindings; `secondary_leader` is the `Alt` bank of the

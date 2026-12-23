@@ -2,12 +2,18 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// Default keybinding profile name when unset in config.
+pub const DEFAULT_PROFILE: &str = "i3_neo";
+
 /// Top-level configuration, loaded from TOML.
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// General settings.
     pub general: GeneralConfig,
+
+    /// Binding profile and leader modifier settings (`[bindings]`).
+    pub bindings: BindingsConfig,
 
     /// Commands for spawning external programs.
     pub commands: CommandsConfig,
@@ -24,18 +30,17 @@ pub struct Config {
     #[serde(default)]
     pub profiles: HashMap<String, ProfileConfig>,
 
-    /// Which keybinding profile to use.
-    pub active_profile: String,
+    /// Legacy top-level fallback for `[bindings].active_profile`.
+    #[serde(rename = "active_profile")]
+    legacy_active_profile: Option<String>,
 
-    /// Modifier(s) that the `leader` placeholder in binding modifiers stands
-    /// for, e.g. "super" or "alt" (or a combination like "ctrl+alt"). The
-    /// built-in profiles use it for every primary binding, and the move/resize
-    /// pointer bindings follow it.
-    pub leader: String,
+    /// Legacy top-level fallback for `[bindings].leader`.
+    #[serde(rename = "leader")]
+    legacy_leader: Option<String>,
 
-    /// Modifier(s) that the `secondary_leader` placeholder stands for. The
-    /// built-in i3_neo profile uses it for its second workspace bank.
-    pub secondary_leader: String,
+    /// Legacy top-level fallback for `[bindings].secondary_leader`.
+    #[serde(rename = "secondary_leader")]
+    legacy_secondary_leader: Option<String>,
 
     /// Bindings added on top of the active profile (built-in or custom).
     /// An entry with the same modifiers and key replaces the profile's binding.
@@ -44,6 +49,29 @@ pub struct Config {
 
     /// Appearance settings.
     pub appearance: AppearanceConfig,
+}
+
+/// Keybinding and pointer-binding settings (`[bindings]` section).
+///
+/// Fields are optional so omitted keys fall back to legacy top-level keys
+/// (`active_profile`, `leader`, `secondary_leader`) and then to built-in
+/// defaults. Read effective values via [`Config::active_profile`],
+/// [`Config::leader`], and [`Config::secondary_leader`].
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct BindingsConfig {
+    /// Which keybinding profile to use ("i3_neo", "notion", or a custom profile).
+    pub active_profile: Option<String>,
+
+    /// Modifier(s) that the `leader` placeholder in binding modifiers stands
+    /// for, e.g. "super" or "alt" (or a combination like "ctrl+alt"). The
+    /// built-in profiles use it for every primary binding, and the move/resize
+    /// pointer bindings follow it.
+    pub leader: Option<String>,
+
+    /// Modifier(s) that the `secondary_leader` placeholder stands for. The
+    /// built-in i3_neo profile uses it for its second workspace bank.
+    pub secondary_leader: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,13 +390,14 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             general: GeneralConfig::default(),
+            bindings: BindingsConfig::default(),
             commands: CommandsConfig::default(),
             workspaces: default_workspaces(),
             winprops: Vec::new(),
             profiles: HashMap::new(),
-            active_profile: "i3_neo".to_string(),
-            leader: crate::bindings::DEFAULT_LEADER.to_string(),
-            secondary_leader: crate::bindings::DEFAULT_SECONDARY_LEADER.to_string(),
+            legacy_active_profile: None,
+            legacy_leader: None,
+            legacy_secondary_leader: None,
             extra_bindings: Vec::new(),
             appearance: AppearanceConfig::default(),
         }
@@ -476,6 +505,36 @@ fn default_workspaces() -> Vec<WorkspaceConfig> {
 // ── Loading ──────────────────────────────────────────────────────────────
 
 impl Config {
+    /// Effective active binding profile (`[bindings].active_profile`, falling
+    /// back to legacy top-level `active_profile`, then `"i3_neo"`).
+    pub fn active_profile(&self) -> &str {
+        self.bindings
+            .active_profile
+            .as_deref()
+            .or(self.legacy_active_profile.as_deref())
+            .unwrap_or(DEFAULT_PROFILE)
+    }
+
+    /// Effective primary leader (`[bindings].leader`, falling back to legacy
+    /// top-level `leader`, then `"super"`).
+    pub fn leader(&self) -> &str {
+        self.bindings
+            .leader
+            .as_deref()
+            .or(self.legacy_leader.as_deref())
+            .unwrap_or(crate::bindings::DEFAULT_LEADER)
+    }
+
+    /// Effective secondary leader (`[bindings].secondary_leader`, falling back
+    /// to legacy top-level `secondary_leader`, then `"alt"`).
+    pub fn secondary_leader(&self) -> &str {
+        self.bindings
+            .secondary_leader
+            .as_deref()
+            .or(self.legacy_secondary_leader.as_deref())
+            .unwrap_or(crate::bindings::DEFAULT_SECONDARY_LEADER)
+    }
+
     pub fn load() -> Self {
         let path = config_path();
         if path.exists() {
@@ -620,17 +679,84 @@ mod tests {
     }
 
     #[test]
-    fn example_configs_parse_and_set_root_profile() {
+    fn bindings_section_works_after_other_sections() {
+        let toml_str = r#"
+            [general]
+            gap = 8
+
+            [commands]
+            terminal = "foot"
+
+            [bindings]
+            active_profile = "notion"
+            leader = "alt"
+            secondary_leader = "super"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.active_profile(), "notion");
+        assert_eq!(cfg.leader(), "alt");
+        assert_eq!(cfg.secondary_leader(), "super");
+    }
+
+    #[test]
+    fn legacy_root_binding_keys_work_as_fallback() {
+        let toml_str = r#"
+            active_profile = "notion"
+            leader = "alt"
+            secondary_leader = "super"
+
+            [general]
+            gap = 8
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.active_profile(), "notion");
+        assert_eq!(cfg.leader(), "alt");
+        assert_eq!(cfg.secondary_leader(), "super");
+    }
+
+    #[test]
+    fn bindings_section_overrides_root_fallback_per_key() {
+        // Explicit default in [bindings] ("super") must still beat a non-default
+        // root fallback ("alt"), while keys omitted from [bindings] inherit root
+        // or fall back to built-in defaults.
+        let toml_str = r#"
+            active_profile = "notion"
+            leader = "alt"
+
+            [bindings]
+            leader = "super"
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.active_profile(), "notion");
+        assert_eq!(cfg.leader(), "super");
+        assert_eq!(cfg.secondary_leader(), "alt");
+    }
+
+    #[test]
+    fn example_configs_parse_and_configure_bindings_section() {
         let example = include_str!("../config.example.toml");
         let cfg: Config = toml::from_str(example).expect("config.example.toml must parse");
-        assert_eq!(cfg.active_profile, "i3_neo");
-        // Verify active_profile is at root (not buried under [commands]):
-        let overridden = example.replace("active_profile = \"i3_neo\"", "active_profile = \"notion\"");
+        assert_eq!(cfg.active_profile(), "i3_neo");
+        assert_eq!(cfg.leader(), "super");
+        assert_eq!(cfg.secondary_leader(), "alt");
+
+        // Verify active_profile and leaders live in [bindings] (not buried under another table):
+        let overridden = example
+            .replace(
+                "active_profile = \"i3_neo\"",
+                "active_profile = \"notion\"",
+            )
+            .replace("# leader = \"super\"", "leader = \"alt\"")
+            .replace("# secondary_leader = \"alt\"", "secondary_leader = \"super\"");
         let cfg2: Config = toml::from_str(&overridden).unwrap();
-        assert_eq!(cfg2.active_profile, "notion");
+        assert_eq!(cfg2.active_profile(), "notion");
+        assert_eq!(cfg2.leader(), "alt");
+        assert_eq!(cfg2.secondary_leader(), "super");
 
         let example2 = include_str!("../config-examples/notion-river.toml");
-        let _: Config = toml::from_str(example2).expect("config-examples/notion-river.toml must parse");
+        let cfg3: Config =
+            toml::from_str(example2).expect("config-examples/notion-river.toml must parse");
+        assert_eq!(cfg3.active_profile(), "i3_neo");
     }
 }
 

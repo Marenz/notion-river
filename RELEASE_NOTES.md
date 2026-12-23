@@ -17,6 +17,7 @@ The bundled River compositor moves to v0.5.1, which keeps our fix for monitors s
 
 <!-- Here goes the main new features and examples or instructions on how to use them -->
 
+- Binding settings (`active_profile`, `leader`, and `secondary_leader`) can now live in a `[bindings]` section anywhere in `config.toml` instead of having to stay at the top level before the first `[section]`. Existing top-level keys continue to work as a fallback.
 - River v0.5.1 brings layer-shell surfaces (waybar, rofi) that are configured until they unmap, `configure_bounds` actually sent to windows, and keyboard modifiers sent to the window under the pointer (Ctrl+scroll zooms an unfocused window).
 - The README points to [wdisplays-rs](https://github.com/Marenz/wdisplays-rs) for interactive monitor layout edits.
 
