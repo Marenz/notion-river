@@ -35,7 +35,10 @@ X11 applications.
 
 %build
 cd vendor/river
-%{zig} build -Doptimize=ReleaseSafe -Dxwayland
+# -Dcpu=baseline: zig targets the build machine's CPU by default, which made
+# the packaged River use AVX-512 from the CI runner and die with SIGILL
+# ("Illegal instruction") on most desktop CPUs.
+%{zig} build -Doptimize=ReleaseSafe -Dxwayland -Dcpu=baseline
 
 %install
 # River 0.4+ has no riverctl; configuration moved to the window management

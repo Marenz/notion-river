@@ -25,5 +25,7 @@ The bundled River compositor moves to v0.5.1, which keeps our fix for monitors s
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
 
+- The River binary in the `.rpm` could crash immediately with "Illegal instruction": it was compiled for whatever CPU the CI machine had. The 0.8.0, 0.8.2 and 0.9.0 packages use AVX-512 and fail on most desktop CPUs (including recent Intel laptops); the others need at least AVX2. River is now built for the generic x86-64 baseline and runs on any 64-bit x86 CPU. A self-built River earlier in `PATH` was unaffected.
+
 - River v0.5.1 works around a wlroots race that sometimes kept Xwayland clients (e.g. Steam) from opening, and fixes a crash when an output is removed during screen capture.
 - A failed output commit (EBUSY from DRM during dock hotplug or resume) no longer leaves a monitor blank: the bundled River retries rendering with a short backoff. Reported upstream as [river#1586](https://codeberg.org/river/river/issues/1586).
