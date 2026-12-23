@@ -124,10 +124,10 @@ impl Default for Leaders {
 impl Leaders {
     pub fn from_config(config: &Config) -> Self {
         Self {
-            leader: Leader::from_config(LEADER, &config.leader, DEFAULT_LEADER),
+            leader: Leader::from_config(LEADER, config.leader(), DEFAULT_LEADER),
             secondary: Leader::from_config(
                 SECONDARY_LEADER,
-                &config.secondary_leader,
+                config.secondary_leader(),
                 DEFAULT_SECONDARY_LEADER,
             ),
         }
@@ -627,13 +627,14 @@ struct ProfileBindings {
 }
 
 fn build_profile_bindings(config: &Config, leaders: &Leaders) -> ProfileBindings {
-    let (normal, mut resize) = if let Some(profile) = config.profiles.get(&config.active_profile)
+    let active_profile = config.active_profile();
+    let (normal, mut resize) = if let Some(profile) = config.profiles.get(active_profile)
         && !profile.bindings.is_empty()
     {
         // The active profile has custom bindings in config.
         (profile.bindings.clone(), profile.resize_bindings.clone())
     } else {
-        match config.active_profile.as_str() {
+        match active_profile {
             "notion" => (builtin_notion_bindings(), builtin_notion_resize_bindings()),
             _ => (builtin_i3_neo_bindings(), builtin_i3_neo_resize_bindings()),
         }
@@ -690,8 +691,8 @@ pub fn get_profile_bindings(
             c.second,
             c.key,
             c.resolved,
-            config.leader,
-            config.secondary_leader,
+            config.leader(),
+            config.secondary_leader(),
         );
     }
     let strip = |list: Vec<ResolvedBinding>| list.into_iter().map(|r| r.binding).collect();
@@ -1021,11 +1022,9 @@ mod tests {
             "mod2",
             "super+mod2",
         ] {
-            let cfg = Config {
-                leader: bad.to_string(),
-                secondary_leader: bad.to_string(),
-                ..Config::default()
-            };
+            let mut cfg = Config::default();
+            cfg.bindings.leader = Some(bad.to_string());
+            cfg.bindings.secondary_leader = Some(bad.to_string());
             assert_eq!(
                 Leaders::from_config(&cfg),
                 Leaders::default(),
@@ -1047,6 +1046,7 @@ mod tests {
     fn resolve_only_replaces_placeholder_parts() {
         let leaders = Leaders::from_config(&config(
             r#"
+            [bindings]
             leader = "alt"
             secondary_leader = "super"
             "#,
@@ -1055,5 +1055,24 @@ mod tests {
         assert_eq!(leaders.resolve("secondary_leader"), "super");
         assert_eq!(leaders.resolve("ctrl+shift"), "ctrl+shift");
         assert_eq!(leaders.resolve(""), "");
+    }
+
+    #[test]
+    fn bindings_section_drives_profile_and_leaders() {
+        let cfg = config(
+            r#"
+            [commands]
+            terminal = "foot"
+
+            [bindings]
+            active_profile = "notion"
+            leader = "alt"
+            "#,
+        );
+        let (normal, resize) = bindings(&cfg);
+        assert_eq!(mods_of(&normal, "Return", "spawn_terminal", None), ALT);
+        assert_eq!(mods_of(&normal, "h", "focus", Some("left")), ALT);
+        assert_eq!(mods_of(&resize, "r", "exit_resize_mode", None), ALT);
+        assert_eq!(Leaders::from_config(&cfg).leader_mask(), ALT);
     }
 }

@@ -1,5 +1,6 @@
 # notion-river configuration — native session
 
+[bindings]
 active_profile = "i3_neo"
 
 [general]
