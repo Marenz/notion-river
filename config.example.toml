@@ -1,7 +1,8 @@
 # notion-river configuration
 # Place this at ~/.config/notion-river/config.toml
 
-# Choose keybinding profile: "i3_neo" or "notion" (must stay at root, before any [section])
+[bindings]
+# Choose keybinding profile: "i3_neo" or "notion"
 active_profile = "i3_neo"
 
 # Modifiers behind the "leader" / "secondary_leader" placeholders. The built-in
@@ -142,7 +143,7 @@ floating = true
 
 # ── Custom Keybinding Profile ────────────────────────────────────────────
 # Uncomment and modify to define your own keybinding profile.
-# Set active_profile = "custom" above to use it.
+# Set active_profile = "custom" under [bindings] above to use it.
 #
 # [profiles.custom]
 # [[profiles.custom.bindings]]
