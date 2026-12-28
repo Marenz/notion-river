@@ -17,3 +17,26 @@
 ## Bug Fixes
 
 <!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+
+- A monitor that drops off and comes back (standby, input switch, cable or
+  dock hiccup) gets its saved layout again. Before, notion-river mistook
+  River switching the returning monitor on for a manual change and dropped
+  the restore, so it stayed at River's defaults: no rotation, scale 1,
+  placed to the right of the others.
+- Tiled windows without explicit fixed dimensions are now clipped to their frame
+  via `set_content_clip_box`, so windows whose minimum size exceeds a narrowed
+  split (such as Chromium/Vivaldi) no longer overflow onto neighboring frames or
+  adjacent monitors.
+- Interactive pointer resizing now notifies every affected window across the
+  split (`inform_resize_start`/`inform_resize_end`), applies the final delta
+  arriving with release, and re-proposes the authoritative final dimensions on
+  release so clients do not stay stuck with stale resize geometry.
+- Tiled windows now receive `xdg_toplevel.configure_bounds` matching their frame
+  size once mapped (cleared on floating/fullscreen), and windows that initially
+  map far from their proposed frame dimensions (such as Qt6/Telegram clamping to
+  the primary output before entering a secondary monitor) automatically receive
+  a post-map configure so they expand to fill their frame.
+- Tab bar decorations now sit at `(-border_width, -TAB_BAR_HEIGHT - border_width)`
+  flush with the frame's top-left corner and outer left/right borders (above the
+  top border), instead of shifting down and right by one border width onto the
+  adjacent frame or monitor.

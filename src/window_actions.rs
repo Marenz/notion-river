@@ -131,6 +131,11 @@ impl WindowManager {
                                     win.last_proposed_height = output_info.height;
                                 }
                             }
+                            if win.last_bounds_width != 0 || win.last_bounds_height != 0 {
+                                win.proxy.set_dimension_bounds(0, 0);
+                                win.last_bounds_width = 0;
+                                win.last_bounds_height = 0;
+                            }
                             win.proxy.fullscreen(output);
                             win.proxy.inform_fullscreen();
                             win.fullscreen = true;
@@ -997,6 +1002,9 @@ mod tests {
             height: 600,
             last_proposed_width: 800,
             last_proposed_height: 600,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
             new: false,
             closed: false,
             frame_id: Some(frame_id),

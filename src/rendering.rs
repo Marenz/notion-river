@@ -31,6 +31,46 @@ pub(crate) fn tiled_window_dimensions(
     }
 }
 
+/// Content clip box dimensions `(width, height)` for a tiled window inside
+/// `rect`. Returns `(0, 0)` (clipping disabled) when `fixed` dimensions are
+/// configured so fixed-dimension bindings are never cropped; otherwise always
+/// returns at least `1×1` because River treats `0` as "disable clip".
+pub(crate) fn tiled_content_clip_box(
+    rect: Rect,
+    border: i32,
+    fixed: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if fixed.is_some() {
+        (0, 0)
+    } else {
+        let bw = border * 2;
+        (
+            (rect.width - bw).max(1),
+            (rect.height - bw - TAB_BAR_HEIGHT).max(1),
+        )
+    }
+}
+
+/// Pixel mismatch threshold for retrying a tiled configure once after initial
+/// map. Large enough to ignore terminal cell-grid rounding (e.g. Contour),
+/// small enough to catch clients that clamp their initial size to another
+/// output before receiving `wl_surface.enter` (e.g. Qt6/Telegram).
+pub(crate) const POST_MAP_REPROPOSE_TOLERANCE: i32 = 32;
+
+/// Whether a newly mapped tiled window's committed size diverges enough from
+/// its proposed frame size to warrant a single post-map configure retry.
+pub(crate) fn needs_post_map_repropose(
+    actual_w: i32,
+    actual_h: i32,
+    proposed_w: i32,
+    proposed_h: i32,
+) -> bool {
+    proposed_w > 0
+        && proposed_h > 0
+        && ((actual_w - proposed_w).abs() > POST_MAP_REPROPOSE_TOLERANCE
+            || (actual_h - proposed_h).abs() > POST_MAP_REPROPOSE_TOLERANCE)
+}
+
 impl WindowManager {
     pub(crate) fn apply_window_management(&mut self, _wm_proxy: &RiverWindowManagerV1) {
         let gap = self.config.general.gap as i32;
@@ -67,12 +107,34 @@ impl WindowManager {
                         // Only propose dimensions when they actually changed —
                         // avoids triggering client-side resize popups on every
                         // render cycle (e.g. contour's size_indicator_on_resize).
-                        if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid)
-                            && (pw != win.last_proposed_width || ph != win.last_proposed_height) {
+                        // Also allow a single post-map retry when a client
+                        // initially mapped far from its proposed size (e.g. Qt6
+                        // clamping to primaryScreen before wl_surface.enter).
+                        if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
+                            let dims_changed =
+                                pw != win.last_proposed_width || ph != win.last_proposed_height;
+                            let post_map_mismatch = win.needs_post_map_repropose
+                                && needs_post_map_repropose(win.width, win.height, pw, ph);
+                            win.needs_post_map_repropose = false;
+                            if dims_changed || post_map_mismatch {
                                 win.proxy.propose_dimensions(pw, ph);
                                 win.last_proposed_width = pw;
                                 win.last_proposed_height = ph;
+                                // Leave bounds at 0 before first map so that a
+                                // post-map retry transitions bounds 0 -> (pw, ph),
+                                // guaranteeing River's needsConfigure() emits a
+                                // fresh xdg_toplevel.configure after wl_surface.enter.
+                                if !win.fullscreen
+                                    && win.width > 0
+                                    && win.height > 0
+                                    && (pw != win.last_bounds_width || ph != win.last_bounds_height)
+                                {
+                                    win.proxy.set_dimension_bounds(pw, ph);
+                                    win.last_bounds_width = pw;
+                                    win.last_bounds_height = ph;
+                                }
                             }
+                        }
                     }
                     // Hide non-active tabs
                     for (i, win_ref) in frame.windows.iter().enumerate() {
@@ -86,6 +148,12 @@ impl WindowManager {
                     }
                 }
             }
+        }
+
+        // Clear any leftover post-map retry flags on hidden tabs/workspaces so
+        // they cannot fire unexpectedly much later.
+        for win in &mut self.windows {
+            win.needs_post_map_repropose = false;
         }
 
         // Manage floating windows: propose dimensions + show
@@ -111,6 +179,11 @@ impl WindowManager {
                 if !on_visible_workspace {
                     win.proxy.hide();
                     continue;
+                }
+                if win.last_bounds_width != 0 || win.last_bounds_height != 0 {
+                    win.proxy.set_dimension_bounds(0, 0);
+                    win.last_bounds_width = 0;
+                    win.last_bounds_height = 0;
                 }
                 if win.width > 0 && win.height > 0 {
                     // Recenter if the window hasn't been positioned with real dims yet
@@ -245,8 +318,8 @@ impl WindowManager {
             rect_x: i32,
             rect_y: i32,
             rect_width: i32,
-            #[allow(dead_code)]
             rect_height: i32,
+            fixed_dimensions: Option<(i32, i32)>,
             is_focused: bool,
             border_color: (u32, u32, u32, u32),
             fractional_scale: f64,
@@ -285,6 +358,18 @@ impl WindowManager {
                         .enumerate()
                         .find(|(_, w)| w.id == active_win.window_id)
                     {
+                        let frame_idx = ws
+                            .root
+                            .all_frame_ids()
+                            .iter()
+                            .position(|id| *id == *frame_id);
+                        let fixed_dimensions = frame_idx.and_then(|fi| {
+                            self.app_bindings.fixed_dimensions_for(
+                                &active_win.app_id,
+                                &ws.name,
+                                fi,
+                            )
+                        });
                         draw_cmds.push(DrawCmd {
                             window_id: active_win.window_id,
                             win_idx: idx,
@@ -293,6 +378,7 @@ impl WindowManager {
                             rect_y: rect.y,
                             rect_width: rect.width,
                             rect_height: rect.height,
+                            fixed_dimensions,
                             is_focused,
                             border_color: color,
                             fractional_scale: output.fractional_scale(),
@@ -322,6 +408,19 @@ impl WindowManager {
             win.node
                 .set_position(cmd.rect_x + border, cmd.rect_y + border + tab_bar_h);
             win.node.place_top();
+
+            // Clip window content to the frame's inner area so clients whose
+            // minimum size exceeds a narrowed frame (or that lag mid-resize)
+            // cannot bleed into adjacent frames or monitors. River places
+            // borders around the clipped intersection and excludes decorations.
+            // Fixed-dimension app bindings pass (0, 0) to disable clipping so
+            // their explicit dimensions are never cropped.
+            let (clip_w, clip_h) = tiled_content_clip_box(
+                Rect::new(cmd.rect_x, cmd.rect_y, cmd.rect_width, cmd.rect_height),
+                border,
+                cmd.fixed_dimensions,
+            );
+            win.proxy.set_content_clip_box(0, 0, clip_w, clip_h);
 
             // Borders
             let all_edges = Edges::Left | Edges::Right | Edges::Top | Edges::Bottom;
@@ -422,6 +521,7 @@ impl WindowManager {
                         &win.proxy,
                         frame,
                         cmd.rect_width,
+                        border,
                         cmd.is_focused,
                         &bound_tabs,
                         cmd.fractional_scale,
@@ -473,6 +573,9 @@ impl WindowManager {
             }
             win.node.set_position(win.float_x, win.float_y);
             win.node.place_top();
+            // Floating windows are not constrained to a tiled frame; clear any
+            // previous tiled content clip box (e.g. after ToggleFloat).
+            win.proxy.set_content_clip_box(0, 0, 0, 0);
             if win.fullscreen {
                 win.proxy.set_borders(Edges::None, 0, 0, 0, 0, 0);
             } else {
@@ -524,4 +627,195 @@ fn parse_hex_color(hex: &str) -> (u32, u32, u32, u32) {
     let g32 = (g as u32 * scale / 255) * 0x01010101;
     let b32 = (b as u32 * scale / 255) * 0x01010101;
     (r32, g32, b32, a32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::layout::{SplitNode, WindowRef};
+    use crate::protocol::river_node_v1::RiverNodeV1;
+    use crate::protocol::river_window_v1::RiverWindowV1;
+    use crate::wm::{FloatingKind, ManagedWindow};
+    use crate::workspace::{Output, OutputId, WorkspaceManager};
+    use wayland_client::Connection;
+
+    #[test]
+    fn tiled_content_clip_box_subtracts_borders_and_tab_bar_and_clamps_to_at_least_one() {
+        assert_eq!(
+            tiled_content_clip_box(Rect::new(0, 0, 300, 1406), 2, None),
+            (296, 1406 - 4 - TAB_BAR_HEIGHT)
+        );
+        // Tiny frame must still clamp to >= 1×1 because 0 disables clipping in River.
+        assert_eq!(
+            tiled_content_clip_box(Rect::new(0, 0, 2, 10), 2, None),
+            (1, 1)
+        );
+        // Fixed-dimension app bindings must disable clipping so they are not cropped.
+        assert_eq!(
+            tiled_content_clip_box(Rect::new(0, 0, 300, 1406), 2, Some((1920, 1080))),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn floating_window_clears_dimension_bounds() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+        let wm_proxy = RiverWindowManagerV1::inert(backend.clone());
+
+        let mut wm = WindowManager::new(Config::default());
+        wm.workspaces = WorkspaceManager::new(&wm.config.workspaces, 0.5);
+        wm.workspaces.outputs.clear();
+        let mut out = Output::new(OutputId(1));
+        out.width = 1920;
+        out.height = 1080;
+        wm.workspaces.outputs.push(out);
+
+        let root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        let ws = &mut wm.workspaces.workspaces[0];
+        ws.active_output = Some(OutputId(1));
+        ws.focused_frame = fid;
+        ws.root = root;
+        wm.workspaces.focused_workspace = ws.id;
+
+        wm.windows.push(ManagedWindow {
+            proxy: RiverWindowV1::inert(backend.clone()),
+            node: RiverNodeV1::inert(backend.clone()),
+            id: 77,
+            app_id: "foot".into(),
+            title: "term".into(),
+            identifier: None,
+            width: 800,
+            height: 600,
+            last_proposed_width: 1916,
+            last_proposed_height: 1052,
+            last_bounds_width: 1916,
+            last_bounds_height: 1052,
+            needs_post_map_repropose: true,
+            new: false,
+            closed: false,
+            frame_id: Some(fid),
+            floating: true,
+            fullscreen: false,
+            capture_sessions: 0,
+            prefers_ssd: true,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 100,
+            float_y: 100,
+            pre_fullscreen_float: None,
+            float_positioned: true,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: Edges::None,
+        });
+
+        wm.apply_window_management(&wm_proxy);
+        assert_eq!(
+            (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
+            (0, 0)
+        );
+        assert!(!wm.windows[0].needs_post_map_repropose);
+    }
+
+    #[test]
+    fn post_map_repropose_ignores_terminal_rounding_and_catches_large_mismatch() {
+        // Terminal snapping to character cells (~8..17px off) should not trigger retry.
+        assert!(!needs_post_map_repropose(916, 1367, 924, 1378));
+        assert!(!needs_post_map_repropose(1436, 1233, 1436, 1233));
+        // Unproposed window must not trigger retry.
+        assert!(!needs_post_map_repropose(1280, 800, 0, 0));
+        // Client clamping initial map size to a smaller primary output (e.g. 1280×800 in 1436×1233).
+        assert!(needs_post_map_repropose(1280, 800, 1436, 1233));
+        // Client refusing to shrink below minimum width (e.g. 500px in 296px frame).
+        assert!(needs_post_map_repropose(500, 1378, 296, 1378));
+    }
+
+    #[test]
+    fn post_map_repropose_retries_once_with_bounds_then_clears() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+        let wm_proxy = RiverWindowManagerV1::inert(backend.clone());
+
+        let mut wm = WindowManager::new(Config::default());
+        wm.config.general.gap = 4;
+        wm.config.general.border_width = 2;
+        wm.workspaces = WorkspaceManager::new(&wm.config.workspaces, 0.5);
+        wm.workspaces.outputs.clear();
+        let mut out = Output::new(OutputId(1));
+        out.width = 1440;
+        out.height = 1261;
+        wm.workspaces.outputs.push(out);
+
+        let mut root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        root.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 99,
+            app_id: "org.telegram.desktop".into(),
+            title: "Telegram".into(),
+        });
+        let ws = &mut wm.workspaces.workspaces[0];
+        ws.active_output = Some(OutputId(1));
+        ws.focused_frame = fid;
+        ws.root = root;
+        wm.workspaces.focused_workspace = ws.id;
+
+        wm.windows.push(ManagedWindow {
+            proxy: RiverWindowV1::inert(backend.clone()),
+            node: RiverNodeV1::inert(backend.clone()),
+            id: 99,
+            app_id: "org.telegram.desktop".into(),
+            title: "Telegram".into(),
+            identifier: None,
+            width: 0,
+            height: 0,
+            last_proposed_width: 0,
+            last_proposed_height: 0,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
+            new: false,
+            closed: false,
+            frame_id: Some(fid),
+            floating: false,
+            fullscreen: false,
+            capture_sessions: 0,
+            prefers_ssd: true,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 0,
+            float_y: 0,
+            pre_fullscreen_float: None,
+            float_positioned: false,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: Edges::None,
+        });
+
+        // Initial manage before map proposes dimensions but leaves bounds at 0
+        // so a post-map retry can transition bounds 0 -> (pw, ph).
+        wm.apply_window_management(&wm_proxy);
+        let expected_w = 1440 - 4;
+        let expected_h = 1261 - 4 - TAB_BAR_HEIGHT;
+        assert_eq!(wm.windows[0].last_proposed_width, expected_w);
+        assert_eq!(wm.windows[0].last_proposed_height, expected_h);
+        assert_eq!(
+            (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
+            (0, 0)
+        );
+
+        // Client maps at 1280×800 instead of 1436×1233.
+        wm.windows[0].width = 1280;
+        wm.windows[0].height = 800;
+        wm.windows[0].needs_post_map_repropose = true;
+
+        wm.apply_window_management(&wm_proxy);
+        assert!(!wm.windows[0].needs_post_map_repropose);
+        assert_eq!(
+            (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
+            (expected_w, expected_h)
+        );
+    }
 }

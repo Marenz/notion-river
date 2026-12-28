@@ -86,6 +86,7 @@ impl DecorationManager {
         window_proxy: &RiverWindowV1,
         frame: &Frame,
         frame_width: i32,
+        border_width: i32,
         is_focused_frame: bool,
         bound_tabs: &[bool],
         fractional_scale: f64,
@@ -154,8 +155,11 @@ impl DecorationManager {
             dec.surface.set_buffer_scale(buffer_scale);
         }
 
-        // Position above the window
-        dec.decoration.set_offset(0, -TAB_BAR_HEIGHT);
+        // Position flush with the frame's top-left corner (above the top border
+        // and aligned with the outer left/right borders so the bar never
+        // overhangs onto an adjacent frame or monitor).
+        dec.decoration
+            .set_offset(-border_width, -TAB_BAR_HEIGHT - border_width);
 
         let needs_redraw = dec.last_width != width
             || dec.last_hash != content_hash

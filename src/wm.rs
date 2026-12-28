@@ -191,6 +191,12 @@ pub struct ManagedWindow {
     /// Last dimensions proposed to the client via propose_dimensions.
     pub last_proposed_width: i32,
     pub last_proposed_height: i32,
+    /// Last dimension bounds sent to the client via set_dimension_bounds.
+    pub last_bounds_width: i32,
+    pub last_bounds_height: i32,
+    /// Set once when a tiled window maps far from its proposed dimensions
+    /// (e.g. Qt6 clamping to primaryScreen before wl_surface.enter).
+    pub needs_post_map_repropose: bool,
     pub new: bool,
     pub closed: bool,
     /// Tiled frame, or workspace-owning frame for a floating window.
@@ -255,6 +261,9 @@ pub struct Seat {
     /// Current absolute pointer position (from pointer_position event).
     pub pointer_x: i32,
     pub pointer_y: i32,
+    /// Windows currently informed of an interactive resize (`inform_resize_start`)
+    /// on this seat, so `inform_resize_end` is guaranteed for every affected window.
+    pub resizing_windows: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -444,10 +453,12 @@ impl WindowManager {
         let t_actions = manage_t0.elapsed();
         self.handle_control_requests(river_outputs);
         let t_control = manage_t0.elapsed();
-        // Apply live pointer resize/move deltas during manage so
+        // Apply live pointer resize/move deltas during manage (including any
+        // final delta arriving in the same cycle as OpRelease) so
         // `apply_window_management` proposes the updated dimensions on the
         // same frame (eliminating the 1-frame lag vs borders/size badges).
         self.handle_seat_ops();
+        self.finish_released_seat_ops();
         self.enforce_app_bindings();
         let t_bindings = manage_t0.elapsed();
         self.apply_window_management(proxy);
@@ -1088,16 +1099,26 @@ impl WindowManager {
             }
 
             // Cancel any seat ops referencing this window
+            let mut end_resize_ids: Vec<u64> = Vec::new();
             for seat in self.seats.values_mut() {
+                seat.resizing_windows.retain(|wid| *wid != *id);
                 match &seat.op {
                     SeatOp::Move { window_id, .. } | SeatOp::Resize { window_id, .. }
                         if *window_id == *id =>
                     {
+                        end_resize_ids.append(&mut seat.resizing_windows);
                         seat.op = SeatOp::None;
                         seat.op_release = false;
                         seat.proxy.op_end();
                     }
                     _ => {}
+                }
+            }
+            for wid in end_resize_ids {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid && !w.closed) {
+                    win.proxy.inform_resize_end();
+                    win.last_proposed_width = 0;
+                    win.last_proposed_height = 0;
                 }
             }
         }
@@ -1658,8 +1679,99 @@ impl WindowManager {
         for (action, _) in actions {
             self.perform_action(action, wm_proxy, river_outputs);
         }
+    }
 
-        // Handle seat op releases
+    /// Active tiled window IDs affected by a pointer resize op.
+    pub(crate) fn active_windows_for_resize_op(&self, op: &SeatOp) -> Vec<u64> {
+        let collect_boundary_frames = |ws_id: WorkspaceId,
+                                       h_path: &Option<Vec<bool>>,
+                                       v_path: &Option<Vec<bool>>|
+         -> Vec<FrameId> {
+            let Some(ws) = self.workspaces.workspaces.get(ws_id.0) else {
+                return Vec::new();
+            };
+            let mut ids = Vec::new();
+            if let Some(hp) = h_path {
+                ids.extend(ws.root.frame_ids_at_path(hp));
+            }
+            if let Some(vp) = v_path {
+                ids.extend(ws.root.frame_ids_at_path(vp));
+            }
+            ids
+        };
+
+        let (ws_id, frame_ids, fallback_window_id) = match op {
+            SeatOp::Resize {
+                workspace_id,
+                window_id,
+                h_boundary_path,
+                v_boundary_path,
+                ..
+            } => (
+                *workspace_id,
+                collect_boundary_frames(*workspace_id, h_boundary_path, v_boundary_path),
+                Some(*window_id),
+            ),
+            SeatOp::ResizeEmpty {
+                workspace_id,
+                h_boundary_path,
+                v_boundary_path,
+                ..
+            } => (
+                *workspace_id,
+                collect_boundary_frames(*workspace_id, h_boundary_path, v_boundary_path),
+                None,
+            ),
+            SeatOp::ResizeFloat {
+                workspace_id,
+                split_path,
+                first_half,
+                ..
+            } => {
+                let ids = self
+                    .workspaces
+                    .workspaces
+                    .get(workspace_id.0)
+                    .map(|ws| ws.root.frame_ids_in_half(split_path, *first_half))
+                    .unwrap_or_default();
+                (*workspace_id, ids, None)
+            }
+            _ => return Vec::new(),
+        };
+
+        let mut win_ids = Vec::new();
+        if let Some(ws) = self.workspaces.workspaces.get(ws_id.0) {
+            for fid in frame_ids {
+                if let Some(active) = ws.root.find_frame(fid).and_then(|f| f.active_window())
+                    && !win_ids.contains(&active.window_id)
+                {
+                    win_ids.push(active.window_id);
+                }
+            }
+        }
+        if let Some(wid) = fallback_window_id
+            && !win_ids.contains(&wid)
+        {
+            win_ids.push(wid);
+        }
+        win_ids
+    }
+
+    /// End interactive resize on `window_ids` and force `apply_window_management`
+    /// to re-propose their authoritative final dimensions alongside `resizing=false`.
+    pub(crate) fn end_resize_for_windows(&mut self, window_ids: &[u64]) {
+        for &wid in window_ids {
+            if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid && !w.closed) {
+                win.proxy.inform_resize_end();
+                win.last_proposed_width = 0;
+                win.last_proposed_height = 0;
+            }
+        }
+    }
+
+    /// Finalize released pointer ops after `handle_seat_ops` has applied any
+    /// final `OpDelta` from the release cycle.
+    pub(crate) fn finish_released_seat_ops(&mut self) {
         // First collect move-drop data before clearing ops (tiled windows only)
         let move_drops: Vec<(u64, i32, i32)> = self
             .seats
@@ -1689,19 +1801,22 @@ impl WindowManager {
             self.handle_move_drop(window_id, drop_x, drop_y, gap);
         }
 
-        // Now clear the ops
+        // Now clear the ops and end interactive resize on every affected window
+        let mut ended_resize_ids: Vec<u64> = Vec::new();
         for seat in self.seats.values_mut() {
             if seat.op_release {
+                ended_resize_ids.append(&mut seat.resizing_windows);
                 if let SeatOp::Resize { window_id, .. } = &seat.op
-                    && let Some(win) = self.windows.iter().find(|w| w.id == *window_id)
+                    && !ended_resize_ids.contains(window_id)
                 {
-                    win.proxy.inform_resize_end();
+                    ended_resize_ids.push(*window_id);
                 }
                 seat.proxy.op_end();
                 seat.op = SeatOp::None;
                 seat.op_release = false;
             }
         }
+        self.end_resize_for_windows(&ended_resize_ids);
     }
 
     /// Apply focus-follows-mouse logic. Extracted for testability.
@@ -1765,6 +1880,7 @@ impl Seat {
             op_start_pointer_y: 0,
             pointer_x: 0,
             pointer_y: 0,
+            resizing_windows: Vec::new(),
         }
     }
 }
@@ -1784,6 +1900,9 @@ impl ManagedWindow {
             height: 0,
             last_proposed_width: 0,
             last_proposed_height: 0,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
             new: true,
             closed: false,
             frame_id: None,
@@ -2077,5 +2196,268 @@ mod tests {
         assert_eq!(target_ids, vec![left, right]);
         // Right frame shrunk from 0.50 to 0.45 of (1920 - 4) = 1916 => left=1053, right=863.
         assert_eq!((targets[1].width, targets[1].height), (863 - 4, 1080 - 4 - TAB_BAR_HEIGHT));
+    }
+
+    #[test]
+    fn active_windows_for_resize_op_collects_both_sides_of_split() {
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        tree.find_frame_mut(ids[0]).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "contour".into(),
+            title: "term".into(),
+        });
+        tree.find_frame_mut(ids[1]).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "vivaldi-stable".into(),
+            title: "browser".into(),
+        });
+
+        let wm = make_test_wm(tree);
+        let op = SeatOp::Resize {
+            workspace_id: WorkspaceId(0),
+            window_id: 20,
+            start_x: 0,
+            start_y: 0,
+            start_width: 0,
+            start_height: 0,
+            edges: Edges::Right | Edges::Bottom,
+            resize_h: true,
+            resize_v: false,
+            h_boundary_path: Some(vec![]),
+            v_boundary_path: None,
+        };
+        assert_eq!(wm.active_windows_for_resize_op(&op), vec![10, 20]);
+    }
+
+    #[test]
+    fn pointer_resize_applies_final_delta_on_release_and_resets_proposed_dims() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        tree.find_frame_mut(ids[0]).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "contour".into(),
+            title: "term".into(),
+        });
+        tree.find_frame_mut(ids[1]).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "vivaldi-stable".into(),
+            title: "browser".into(),
+        });
+
+        let mut wm = make_test_wm(tree);
+        for (wid, fid) in [(10, ids[0]), (20, ids[1])] {
+            wm.windows.push(ManagedWindow {
+                proxy: RiverWindowV1::inert(backend.clone()),
+                node: RiverNodeV1::inert(backend.clone()),
+                id: wid,
+                app_id: "test".into(),
+                title: "test".into(),
+                identifier: None,
+                width: 954,
+                height: 1052,
+                last_proposed_width: 954,
+                last_proposed_height: 1052,
+                last_bounds_width: 954,
+                last_bounds_height: 1052,
+                needs_post_map_repropose: false,
+                new: false,
+                closed: false,
+                frame_id: Some(fid),
+                floating: false,
+                fullscreen: false,
+                capture_sessions: 0,
+                prefers_ssd: true,
+                floating_kind: FloatingKind::Dialog,
+                float_x: 0,
+                float_y: 0,
+                pre_fullscreen_float: None,
+                float_positioned: false,
+                pointer_move_requested: None,
+                pointer_resize_requested: None,
+                pointer_resize_requested_edges: Edges::None,
+            });
+        }
+
+        let op = SeatOp::Resize {
+            workspace_id: WorkspaceId(0),
+            window_id: 20,
+            start_x: 0,
+            start_y: 0,
+            start_width: 0,
+            start_height: 0,
+            edges: Edges::Right | Edges::Bottom,
+            resize_h: true,
+            resize_v: false,
+            h_boundary_path: Some(vec![]),
+            v_boundary_path: None,
+        };
+        insert_inert_seat(&mut wm, op, true);
+        for seat in wm.seats.values_mut() {
+            seat.op_start_pointer_x = 960;
+            seat.op_start_pointer_y = 540;
+            seat.op_dx = 200; // final delta arriving in the same cycle as OpRelease
+            seat.op_dy = 0;
+            seat.resizing_windows = vec![10, 20];
+        }
+
+        wm.handle_seat_ops();
+        wm.finish_released_seat_ops();
+
+        // Final delta moved the split right from ~960 to ~1160.
+        let layouts = wm.workspaces.workspaces[0]
+            .root
+            .calculate_layout(Rect::new(0, 0, 1920, 1080), 4);
+        assert!(
+            layouts[0].1.width > 1100,
+            "expected final OpDelta to apply on release, got left width {}",
+            layouts[0].1.width
+        );
+        // Both resized windows had last_proposed_* reset so apply_window_management
+        // re-proposes the authoritative final dimensions alongside resizing=false.
+        for win in &wm.windows {
+            assert_eq!((win.last_proposed_width, win.last_proposed_height), (0, 0));
+        }
+        for seat in wm.seats.values() {
+            assert!(matches!(seat.op, SeatOp::None));
+            assert!(!seat.op_release);
+            assert!(seat.resizing_windows.is_empty());
+        }
+    }
+
+    #[test]
+    fn closing_sibling_window_mid_resize_removes_it_from_resizing_windows() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        tree.find_frame_mut(ids[0]).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "contour".into(),
+            title: "term".into(),
+        });
+        tree.find_frame_mut(ids[1]).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "vivaldi-stable".into(),
+            title: "browser".into(),
+        });
+
+        let mut wm = make_test_wm(tree);
+        for (wid, fid, closed) in [(10, ids[0], true), (20, ids[1], false)] {
+            wm.windows.push(ManagedWindow {
+                proxy: RiverWindowV1::inert(backend.clone()),
+                node: RiverNodeV1::inert(backend.clone()),
+                id: wid,
+                app_id: "test".into(),
+                title: "test".into(),
+                identifier: None,
+                width: 954,
+                height: 1052,
+                last_proposed_width: 954,
+                last_proposed_height: 1052,
+                last_bounds_width: 954,
+                last_bounds_height: 1052,
+                needs_post_map_repropose: false,
+                new: false,
+                closed,
+                frame_id: Some(fid),
+                floating: false,
+                fullscreen: false,
+                capture_sessions: 0,
+                prefers_ssd: true,
+                floating_kind: FloatingKind::Dialog,
+                float_x: 0,
+                float_y: 0,
+                pre_fullscreen_float: None,
+                float_positioned: false,
+                pointer_move_requested: None,
+                pointer_resize_requested: None,
+                pointer_resize_requested_edges: Edges::None,
+            });
+        }
+
+        // Resize op is anchored on window 20; sibling window 10 closes mid-drag.
+        insert_inert_seat(
+            &mut wm,
+            SeatOp::Resize {
+                workspace_id: WorkspaceId(0),
+                window_id: 20,
+                start_x: 0,
+                start_y: 0,
+                start_width: 0,
+                start_height: 0,
+                edges: Edges::Right | Edges::Bottom,
+                resize_h: true,
+                resize_v: false,
+                h_boundary_path: Some(vec![]),
+                v_boundary_path: None,
+            },
+            false,
+        );
+        for seat in wm.seats.values_mut() {
+            seat.resizing_windows = vec![10, 20];
+        }
+
+        wm.remove_closed_windows();
+        let seat = wm.seats.values().next().unwrap();
+        // Resize op stays active for surviving window 20, while closed sibling 10 is removed.
+        assert!(matches!(seat.op, SeatOp::Resize { window_id: 20, .. }));
+        assert_eq!(seat.resizing_windows, vec![20]);
+        assert_eq!(wm.windows.len(), 1);
+        assert_eq!(wm.windows[0].id, 20);
+    }
+
+    #[test]
+    fn end_resize_for_windows_skips_closed_and_resets_open_windows() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let tree = SplitNode::single_frame();
+        let fid = tree.first_frame_id();
+        let mut wm = make_test_wm(tree);
+        for (wid, closed) in [(10, false), (20, true)] {
+            wm.windows.push(ManagedWindow {
+                proxy: RiverWindowV1::inert(backend.clone()),
+                node: RiverNodeV1::inert(backend.clone()),
+                id: wid,
+                app_id: "test".into(),
+                title: "test".into(),
+                identifier: None,
+                width: 800,
+                height: 600,
+                last_proposed_width: 800,
+                last_proposed_height: 600,
+                last_bounds_width: 800,
+                last_bounds_height: 600,
+                needs_post_map_repropose: false,
+                new: false,
+                closed,
+                frame_id: Some(fid),
+                floating: false,
+                fullscreen: false,
+                capture_sessions: 0,
+                prefers_ssd: true,
+                floating_kind: FloatingKind::Dialog,
+                float_x: 0,
+                float_y: 0,
+                pre_fullscreen_float: None,
+                float_positioned: false,
+                pointer_move_requested: None,
+                pointer_resize_requested: None,
+                pointer_resize_requested_edges: Edges::None,
+            });
+        }
+
+        wm.end_resize_for_windows(&[10, 20]);
+        // Open window 10 has last_proposed_* reset so it re-proposes; closed window 20 is untouched.
+        assert_eq!((wm.windows[0].last_proposed_width, wm.windows[0].last_proposed_height), (0, 0));
+        assert_eq!((wm.windows[1].last_proposed_width, wm.windows[1].last_proposed_height), (800, 600));
     }
 }

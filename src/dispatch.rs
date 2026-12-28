@@ -624,6 +624,9 @@ mod dialog_tests {
                 height: 600,
                 last_proposed_width: 800,
                 last_proposed_height: 600,
+                last_bounds_width: 0,
+                last_bounds_height: 0,
+                needs_post_map_repropose: false,
                 new: false,
                 closed: false,
                 frame_id: Some(frame_id),
@@ -714,8 +717,33 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 window.closed = true;
             }
             Event::Dimensions { width, height } => {
+                let was_unmapped = window.width == 0 && window.height == 0;
                 window.width = width;
                 window.height = height;
+                let trigger_post_map = was_unmapped
+                    && width > 0
+                    && height > 0
+                    && !window.floating
+                    && crate::rendering::needs_post_map_repropose(
+                        width,
+                        height,
+                        window.last_proposed_width,
+                        window.last_proposed_height,
+                    );
+                if trigger_post_map {
+                    window.needs_post_map_repropose = true;
+                    log::info!(
+                        "Window {} mapped at {}x{} vs proposed {}x{}; scheduling post-map configure retry",
+                        window.id,
+                        width,
+                        height,
+                        window.last_proposed_width,
+                        window.last_proposed_height,
+                    );
+                    if let Some(wm_proxy) = &state.river_wm {
+                        wm_proxy.manage_dirty();
+                    }
+                }
             }
             Event::DimensionsHint {
                 min_width,
@@ -1206,7 +1234,6 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                             );
                             let edges = crate::protocol::river_window_v1::Edges::Right
                                 | crate::protocol::river_window_v1::Edges::Bottom;
-                            win.proxy.inform_resize_start();
                             Some(SeatOp::Resize {
                                 workspace_id: ws_id,
                                 window_id: win.id,
@@ -1310,8 +1337,34 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                     None
                 };
 
-                // Now mutably borrow the seat and apply
+                // Now mutably borrow the seat and apply.
+                // River dispatches pointer_binding::Pressed from Seat.manageStart
+                // after the WM state is already `.manage`, so manage-only
+                // requests (`inform_resize_start/end`, `op_start_pointer`) are
+                // protocol-valid here.
                 if let Some(op) = new_op {
+                    // End any stale interactive resize on this seat before
+                    // starting a new op so `resizing` never leaks.
+                    let stale_resizing: Vec<u64> = state
+                        .wm
+                        .seats
+                        .get_mut(data)
+                        .map(|s| std::mem::take(&mut s.resizing_windows))
+                        .unwrap_or_default();
+                    state.wm.end_resize_for_windows(&stale_resizing);
+
+                    let resizing_windows = state.wm.active_windows_for_resize_op(&op);
+                    for &wid in &resizing_windows {
+                        if let Some(win) = state
+                            .wm
+                            .windows
+                            .iter()
+                            .find(|w| w.id == wid && !w.closed)
+                        {
+                            win.proxy.inform_resize_start();
+                        }
+                    }
+
                     let seat = state.wm.seats.get_mut(data).unwrap();
                     seat.proxy.op_start_pointer();
                     seat.op_dx = 0;
@@ -1320,6 +1373,7 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                     seat.op_prev_dy = 0;
                     seat.op_start_pointer_x = seat.pointer_x;
                     seat.op_start_pointer_y = seat.pointer_y;
+                    seat.resizing_windows = resizing_windows;
                     seat.op = op;
                 }
             }
@@ -1520,102 +1574,30 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
             Event::Head { head } => {
                 let hid = head.id().protocol_id() as u64;
                 log::info!("Output management: new head id={hid}");
-                state.monitors.head_membership_changed = true;
                 state.output_head_proxies.insert(hid, head);
-                state
-                    .monitors
-                    .heads
-                    .insert(hid, crate::monitors::HeadLive::default());
+                state.monitors.note_head_added(hid);
             }
             Event::Done { serial } => {
-                state.monitors.serial = Some(serial);
-                let now = std::time::Instant::now();
-
-                // Every Done is a topology change signal: reset the quiet timer
-                // and push any pending apply's deadline forward so we only act
-                // once things have been quiet for SETTLE_DELAY.
-                state.monitors.note_topology_change(now);
-
-                let Some((set_key, snap)) =
-                    crate::monitors::snapshot(&state.monitors.heads, &state.monitors.modes)
-                else {
-                    // Metadata still settling; wait for next Done.
-                    return;
-                };
-
-                let is_reappearance = std::mem::take(&mut state.monitors.head_membership_changed)
-                    || state.monitors.last_set_key.as_deref() != Some(set_key.as_str());
-
-                // Case 1: we just issued an apply for this set; this Done is
-                // the compositor's ack of our apply. Check this BEFORE feeding
-                // the flap detector so a self-apply that recreates a head
-                // doesn't trip flap quarantine.
-                if state.monitors.take_pending_self_apply(&set_key, now) {
-                    state.monitors.last_set_key = Some(set_key.clone());
-                    log::info!("Acknowledged self-apply for set '{set_key}'");
-                    return;
-                }
-
-                // When the live set key changes or head membership shifts, this
-                // is a (re)appearance of a monitor set: reset retry budgets,
-                // drop any pending apply for the old set, and feed the flap
-                // detector.
-                let quarantined = if is_reappearance {
-                    state.monitors.reset_attempts_except(&set_key);
-                    if state
-                        .monitors
-                        .pending_apply
-                        .as_ref()
-                        .is_some_and(|p| p.set_key != set_key)
-                    {
-                        state.monitors.clear_pending_apply();
+                use crate::monitors::DoneOutcome;
+                match state.monitors.on_done(serial, std::time::Instant::now()) {
+                    DoneOutcome::SelfApplyAcked { set_key } => {
+                        log::info!("Acknowledged self-apply for set '{set_key}'");
                     }
-                    state.monitors.note_set_appearance(&set_key, now)
-                } else {
-                    state.monitors.flap_quarantined(&set_key, now)
-                };
-                state.monitors.last_set_key = Some(set_key.clone());
-
-                if quarantined {
-                    // Do not apply, do not save, do not schedule. The link is
-                    // unstable; poking it just perpetuates the loop. Wait for it
-                    // to settle (quarantine lifts after FLAP_COOLDOWN of quiet).
-                    state.monitors.clear_pending_apply();
-                    return;
-                }
-
-                // Profiles are reconnect defaults. A settings-only Done on the
-                // same physical heads is not a request to restore or persist,
-                // and must also cancel any queued restore so a live edit during
-                // the settle/retry window is never overwritten.
-                if let Some(target) = state.monitors.profiles.get(&set_key).cloned() {
-                    if target == snap {
-                        // Live already matches saved. Nothing to do; clear any
-                        // stale failure bookkeeping and drop a pending apply.
-                        state.monitors.clear_failure(&set_key);
-                        state.monitors.clear_pending_apply();
-                    } else if !is_reappearance {
-                        state.monitors.clear_pending_apply();
-                    } else if state.monitors.attempts_exhausted(&set_key) {
-                        // We tried MAX_APPLY_ATTEMPTS times and the compositor
-                        // kept rejecting. Stop looping until the topology
-                        // changes again (which resets the counter).
-                    } else {
-                        // Diverged on (re)appearance: schedule a debounced apply.
-                        state.monitors.schedule_apply(set_key.clone(), target, now);
-                        log::debug!(
-                            "Set '{set_key}' diverged from saved profile; scheduling apply after settle"
-                        );
-                    }
-                } else {
-                    // Case 3: no saved profile for this set. Stay out of the
-                    // way: do not apply, do not save. The user configures the
-                    // layout (e.g. via wdisplays) and runs `notion-ctl
-                    // save-monitors` to persist it.
-                    state.monitors.clear_pending_apply();
-                    log::info!(
+                    DoneOutcome::NoProfile { set_key } => log::info!(
                         "Monitor set '{set_key}' has no saved profile; not applying. Run 'notion-ctl save-monitors' to persist current live state."
-                    );
+                    ),
+                    DoneOutcome::LiveEditKept { set_key } => log::info!(
+                        "Monitor set '{set_key}' changed on the same heads; keeping it for this session"
+                    ),
+                    DoneOutcome::AttemptsExhausted { set_key } => log::info!(
+                        "Monitor set '{set_key}' diverges from its saved profile, but restoring it failed too often; leaving it"
+                    ),
+                    DoneOutcome::RestoreScheduled { set_key } => log::info!(
+                        "Monitor set '{set_key}' diverges from its saved profile; restoring once outputs settle"
+                    ),
+                    DoneOutcome::Incomplete
+                    | DoneOutcome::Quarantined { .. }
+                    | DoneOutcome::MatchesSaved { .. } => {}
                 }
             }
             Event::Finished => {
@@ -1626,6 +1608,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for AppData {
                 state.monitors.pending_self_apply = None;
                 state.monitors.clear_pending_apply();
                 state.monitors.heads.clear();
+                state.monitors.heads_awaiting_enable.clear();
                 state.monitors.modes.clear();
                 state.output_head_proxies.clear();
                 state.output_mode_proxies.clear();
@@ -1684,8 +1667,7 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for AppData {
             }
             Event::Scale { scale } => head.scale_fixed = (scale * 120_000.0).round() as i32,
             Event::Finished => {
-                state.monitors.heads.remove(&hid);
-                state.monitors.head_membership_changed = true;
+                state.monitors.note_head_removed(hid);
                 state.output_head_proxies.remove(&hid);
             }
         }

@@ -23,7 +23,7 @@
 //! not part of equality (used only as a hint when picking a `wl_output` mode).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -246,6 +246,13 @@ pub struct Monitors {
     pub last_set_key: Option<SetKey>,
     /// Also detect unplug/replug coalesced into a single Done with the same EDIDs.
     pub head_membership_changed: bool,
+    /// Heads announced since the last complete `Done` in which they were
+    /// enabled. River advertises a hotplugged output *disabled* first and only
+    /// enables it (preferred mode, scale 1, no rotation) in a later cycle, so
+    /// one appearance spans two `Done` events. The second one, the compositor
+    /// switching the new head on, still belongs to the appearance and must not
+    /// be mistaken for a live user edit that cancels the queued restore.
+    pub heads_awaiting_enable: HashSet<u64>,
     /// If `Some((key, issued_at))`, we issued an apply for this set key and are
     /// waiting for the compositor to ack it. The next `Done` for this set key
     /// within [`SELF_APPLY_ACK_TTL`] will be treated as confirmation rather
@@ -483,6 +490,194 @@ impl Monitors {
         self.flap_history.remove(set_key);
         self.flap_quarantine.remove(set_key);
     }
+
+    /// A `zwlr_output_manager_v1.head` event announced a new head.
+    pub fn note_head_added(&mut self, hid: u64) {
+        self.head_membership_changed = true;
+        self.heads.insert(hid, HeadLive::default());
+        self.heads_awaiting_enable.insert(hid);
+    }
+
+    /// A `zwlr_output_head_v1.finished` event removed a head.
+    pub fn note_head_removed(&mut self, hid: u64) {
+        self.head_membership_changed = true;
+        self.heads.remove(&hid);
+        self.heads_awaiting_enable.remove(&hid);
+    }
+
+    /// True if a newly announced head is enabled now. Each such head counts
+    /// once; heads still disabled keep waiting for the compositor to enable
+    /// them.
+    fn take_newly_enabled_heads(&mut self) -> bool {
+        let heads = &self.heads;
+        let mut any = false;
+        self.heads_awaiting_enable
+            .retain(|hid| match heads.get(hid) {
+                Some(head) if head.enabled => {
+                    any = true;
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+        any
+    }
+
+    /// Decide what to do about a `zwlr_output_manager_v1.done` event.
+    ///
+    /// Saved profiles are restored only when monitors *appear*: at startup,
+    /// when the set of heads changes, or when the compositor first enables a
+    /// newly announced head. Any other change on the same heads is a live edit
+    /// (e.g. `wdisplays`): it is kept for the session and cancels a queued
+    /// restore instead of being overwritten.
+    pub fn on_done(&mut self, serial: u32, now: Instant) -> DoneOutcome {
+        self.serial = Some(serial);
+
+        // Every Done is a topology change signal: reset the quiet timer and
+        // push any pending apply's deadline forward so we only act once things
+        // have been quiet for SETTLE_DELAY.
+        self.note_topology_change(now);
+
+        let Some((set_key, snap)) = snapshot(&self.heads, &self.modes) else {
+            // Metadata still settling; wait for the next Done.
+            return DoneOutcome::Incomplete;
+        };
+
+        let membership_changed = std::mem::take(&mut self.head_membership_changed)
+            || self.last_set_key.as_deref() != Some(set_key.as_str());
+        let head_enabled = self.take_newly_enabled_heads();
+        log::info!(
+            "Output management done: {}{}{}",
+            describe_snapshot(&snap),
+            if membership_changed {
+                " [heads changed]"
+            } else {
+                ""
+            },
+            if head_enabled {
+                " [new head enabled]"
+            } else {
+                ""
+            },
+        );
+
+        // We just issued an apply for this set; this Done is the compositor's
+        // ack. Check this BEFORE feeding the flap detector so a self-apply that
+        // recreates a head doesn't trip flap quarantine.
+        if self.take_pending_self_apply(&set_key, now) {
+            self.last_set_key = Some(set_key.clone());
+            self.heads_awaiting_enable.clear();
+            return DoneOutcome::SelfApplyAcked { set_key };
+        }
+
+        // A (re)appearance of a monitor set: reset retry budgets, drop any
+        // pending apply for another set, and feed the flap detector. The
+        // compositor enabling a head it announced in an earlier Done is the
+        // same appearance and is not counted again.
+        let quarantined = if membership_changed {
+            self.reset_attempts_except(&set_key);
+            if self
+                .pending_apply
+                .as_ref()
+                .is_some_and(|p| p.set_key != set_key)
+            {
+                self.clear_pending_apply();
+            }
+            self.note_set_appearance(&set_key, now)
+        } else {
+            self.flap_quarantined(&set_key, now)
+        };
+        self.last_set_key = Some(set_key.clone());
+
+        if quarantined {
+            // Do not apply, do not save, do not schedule. The link is unstable;
+            // poking it just perpetuates the loop. Quarantine lifts after
+            // FLAP_COOLDOWN of quiet.
+            self.clear_pending_apply();
+            self.heads_awaiting_enable.clear();
+            return DoneOutcome::Quarantined { set_key };
+        }
+
+        let Some(target) = self.profiles.get(&set_key).cloned() else {
+            // No saved profile: stay out of the way. The user configures the
+            // layout and runs `notion-ctl save-monitors` to persist it.
+            self.clear_pending_apply();
+            self.heads_awaiting_enable.clear();
+            return DoneOutcome::NoProfile { set_key };
+        };
+
+        // Any head that the saved profile itself keeps disabled is NOT waiting
+        // for River to enable it; drop it now so turning it on later by hand
+        // (e.g. wdisplays) is treated as a session-local LiveEditKept instead
+        // of triggering a restore that switches it back off.
+        let heads = &self.heads;
+        self.heads_awaiting_enable.retain(|hid| {
+            let Some(head) = heads.get(hid) else {
+                return false;
+            };
+            let Some(key) = monitor_key(head.name.as_deref(), head.description.as_deref()) else {
+                return false;
+            };
+            target.get(&key).is_some_and(|saved| saved.enabled)
+        });
+
+        if target == snap {
+            self.clear_failure(&set_key);
+            self.clear_pending_apply();
+            self.heads_awaiting_enable.clear();
+            DoneOutcome::MatchesSaved { set_key }
+        } else if !(membership_changed || head_enabled) {
+            self.clear_pending_apply();
+            self.heads_awaiting_enable.clear();
+            DoneOutcome::LiveEditKept { set_key }
+        } else if self.attempts_exhausted(&set_key) {
+            self.heads_awaiting_enable.clear();
+            DoneOutcome::AttemptsExhausted { set_key }
+        } else {
+            self.schedule_apply(set_key.clone(), target, now);
+            DoneOutcome::RestoreScheduled { set_key }
+        }
+    }
+}
+
+/// What [`Monitors::on_done`] decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DoneOutcome {
+    /// Head metadata incomplete; nothing decided yet.
+    Incomplete,
+    /// The compositor acknowledged our own apply.
+    SelfApplyAcked { set_key: SetKey },
+    /// The set is flapping; left alone.
+    Quarantined { set_key: SetKey },
+    /// No saved profile for this set; left alone.
+    NoProfile { set_key: SetKey },
+    /// Live state already matches the saved profile.
+    MatchesSaved { set_key: SetKey },
+    /// Same heads, different settings: a live edit, kept for the session.
+    LiveEditKept { set_key: SetKey },
+    /// Diverged on appearance, but the retry budget is used up.
+    AttemptsExhausted { set_key: SetKey },
+    /// Diverged on appearance: a debounced restore is queued.
+    RestoreScheduled { set_key: SetKey },
+}
+
+/// One-line, sorted summary of a snapshot for the log.
+fn describe_snapshot(snap: &HashMap<String, SavedHead>) -> String {
+    let mut parts: Vec<String> = snap
+        .iter()
+        .map(|(key, h)| {
+            if h.enabled {
+                format!(
+                    "{key}: {}x{}+{}+{} scale {:.2} transform {}",
+                    h.mode_w, h.mode_h, h.position_x, h.position_y, h.scale, h.transform
+                )
+            } else {
+                format!("{key}: off")
+            }
+        })
+        .collect();
+    parts.sort();
+    parts.join("; ")
 }
 
 /// Build a `(set_key, edid -> SavedHead)` snapshot from the current head live
@@ -961,5 +1156,257 @@ mod tests {
 
         b.scale = 1.25;
         assert_ne!(a, b);
+    }
+
+    // ── Done handling: restore on appearance, keep live edits ──────────
+
+    const LANDSCAPE: &str = "LG 503NTWG54001";
+    const PORTRAIT: &str = "LG 507NTFALB971";
+
+    /// The live session's setup: landscape at 0,913 and portrait rotated
+    /// 270° to its right, both at scale 1.5.
+    fn desk_profile() -> HashMap<String, SavedHead> {
+        let head = |x, y, transform| SavedHead {
+            mode_w: 3840,
+            mode_h: 2160,
+            position_x: x,
+            position_y: y,
+            scale: 1.5,
+            transform,
+            enabled: true,
+        };
+        HashMap::from([
+            (LANDSCAPE.to_owned(), head(0, 913, 0)),
+            (PORTRAIT.to_owned(), head(2560, 0, 3)),
+        ])
+    }
+
+    fn desk_key() -> SetKey {
+        set_key_from(&[LANDSCAPE, PORTRAIT])
+    }
+
+    /// A head as River reports it once configured per `desk_profile`.
+    fn desk_head(name: &str, desc: &str) -> HeadLive {
+        let saved = &desk_profile()[desc];
+        HeadLive {
+            scale_fixed: (saved.scale * 120_000.0) as i32,
+            transform: saved.transform,
+            ..live(
+                name,
+                &format!("{desc} ({name})"),
+                saved.mode_w,
+                saved.mode_h,
+                saved.position_x,
+                saved.position_y,
+            )
+        }
+    }
+
+    /// The portrait head as River first announces it after a hotplug:
+    /// disabled, no mode yet.
+    fn portrait_announced() -> HeadLive {
+        HeadLive {
+            enabled: false,
+            scale_fixed: 0,
+            ..live("DP-1", &format!("{PORTRAIT} (DP-1)"), 0, 0, 0, 0)
+        }
+    }
+
+    /// The portrait head once River enabled it with its own defaults:
+    /// preferred mode, scale 1, no rotation, auto-layout position.
+    fn portrait_river_defaults() -> HeadLive {
+        live("DP-1", &format!("{PORTRAIT} (DP-1)"), 3840, 2160, 2560, 913)
+    }
+
+    /// Monitors after startup, live state matching the saved profile.
+    fn desk_at_startup(now: Instant) -> Monitors {
+        let mut mons = Monitors::default();
+        mons.profiles.insert(desk_key(), desk_profile());
+        mons.note_head_added(1);
+        mons.heads.insert(1, desk_head("HDMI-A-1", LANDSCAPE));
+        mons.note_head_added(2);
+        mons.heads.insert(2, desk_head("DP-1", PORTRAIT));
+        assert_eq!(
+            mons.on_done(1, now),
+            DoneOutcome::MatchesSaved {
+                set_key: desk_key()
+            }
+        );
+        mons
+    }
+
+    /// The portrait monitor (head 2) drops off and comes back as head `hid`
+    /// the way River 0.5 reports it: wlroots finishes the old head without a
+    /// `done`, River announces the new head disabled, then enables it with its
+    /// defaults in the next cycle.
+    fn replug_portrait(mons: &mut Monitors, hid: u64, now: Instant) -> [DoneOutcome; 2] {
+        mons.note_head_removed(2);
+        mons.note_head_added(hid);
+        mons.heads.insert(hid, portrait_announced());
+        let announced = mons.on_done(10, now);
+
+        mons.heads.insert(hid, portrait_river_defaults());
+        let enabled = mons.on_done(11, now + Duration::from_millis(30));
+        [announced, enabled]
+    }
+
+    #[test]
+    fn replug_restores_profile_after_compositor_enables_head() {
+        let now = Instant::now();
+        let mut mons = desk_at_startup(now);
+
+        let later = now + Duration::from_secs(60);
+        let [announced, enabled] = replug_portrait(&mut mons, 3, later);
+        let scheduled = DoneOutcome::RestoreScheduled {
+            set_key: desk_key(),
+        };
+        assert_eq!(announced, scheduled);
+        // Before the fix this was LiveEditKept, which dropped the restore and
+        // left the portrait monitor unrotated at scale 1.
+        assert_eq!(enabled, scheduled);
+        let pending = mons.pending_apply.as_ref().expect("restore stays queued");
+        assert_eq!(pending.target, desk_profile());
+    }
+
+    #[test]
+    fn replug_counts_as_one_appearance_for_flap_detection() {
+        let now = Instant::now();
+        let mut mons = desk_at_startup(now);
+        replug_portrait(&mut mons, 3, now + Duration::from_secs(1));
+        // Startup plus one replug: the compositor enabling the head is part of
+        // the replug, not a second appearance.
+        assert_eq!(mons.flap_history[&desk_key()].len(), 2);
+    }
+
+    #[test]
+    fn live_edit_after_replug_still_cancels_restore() {
+        let now = Instant::now();
+        let mut mons = desk_at_startup(now);
+        let later = now + Duration::from_secs(60);
+        replug_portrait(&mut mons, 3, later);
+
+        // wdisplays rotates the landscape monitor before the restore fires.
+        mons.heads.get_mut(&1).unwrap().transform = 2;
+        assert_eq!(
+            mons.on_done(12, later + Duration::from_millis(100)),
+            DoneOutcome::LiveEditKept {
+                set_key: desk_key()
+            }
+        );
+        assert!(mons.pending_apply.is_none());
+    }
+
+    #[test]
+    fn head_announced_enabled_restores_in_one_done() {
+        let now = Instant::now();
+        let mut mons = desk_at_startup(now);
+        mons.note_head_removed(2);
+        mons.note_head_added(3);
+        mons.heads.insert(3, portrait_river_defaults());
+        assert_eq!(
+            mons.on_done(10, now + Duration::from_secs(60)),
+            DoneOutcome::RestoreScheduled {
+                set_key: desk_key()
+            }
+        );
+        assert!(mons.heads_awaiting_enable.is_empty());
+
+        // A later edit on the same heads is a live edit again.
+        mons.heads.get_mut(&3).unwrap().transform = 1;
+        assert_eq!(
+            mons.on_done(11, now + Duration::from_secs(61)),
+            DoneOutcome::LiveEditKept {
+                set_key: desk_key()
+            }
+        );
+    }
+
+    #[test]
+    fn settings_change_on_same_heads_is_kept() {
+        let now = Instant::now();
+        let mut mons = desk_at_startup(now);
+        mons.heads.get_mut(&2).unwrap().transform = 0;
+        assert_eq!(
+            mons.on_done(2, now + Duration::from_secs(5)),
+            DoneOutcome::LiveEditKept {
+                set_key: desk_key()
+            }
+        );
+        assert!(mons.pending_apply.is_none());
+    }
+
+    #[test]
+    fn startup_disabled_head_enabled_by_user_is_kept() {
+        let now = Instant::now();
+        let profile = HashMap::from([
+            (
+                "Laptop Panel".to_owned(),
+                SavedHead {
+                    enabled: false,
+                    mode_w: 0,
+                    mode_h: 0,
+                    position_x: 0,
+                    position_y: 0,
+                    scale: 1.0,
+                    transform: 0,
+                },
+            ),
+            (
+                LANDSCAPE.to_owned(),
+                SavedHead {
+                    enabled: true,
+                    mode_w: 3840,
+                    mode_h: 2160,
+                    position_x: 0,
+                    position_y: 0,
+                    scale: 1.5,
+                    transform: 0,
+                },
+            ),
+        ]);
+        let key = set_key_from(&["Laptop Panel", LANDSCAPE]);
+
+        let mut mons = Monitors::default();
+        mons.profiles.map.insert(key.clone(), profile);
+        mons.note_head_added(1);
+        mons.heads.insert(
+            1,
+            HeadLive {
+                enabled: false,
+                scale_fixed: 0,
+                ..live("eDP-1", "Laptop Panel (eDP-1)", 0, 0, 0, 0)
+            },
+        );
+        mons.note_head_added(2);
+        mons.heads.insert(
+            2,
+            HeadLive {
+                scale_fixed: 180_000,
+                ..live("DP-3", &format!("{LANDSCAPE} (DP-3)"), 3840, 2160, 0, 0)
+            },
+        );
+
+        assert_eq!(
+            mons.on_done(1, now),
+            DoneOutcome::MatchesSaved {
+                set_key: key.clone()
+            }
+        );
+        assert!(mons.heads_awaiting_enable.is_empty());
+
+        // User turns the laptop panel on manually via wdisplays: must be kept
+        // as a session-local edit, not turned back off by a restore.
+        mons.heads.insert(
+            1,
+            HeadLive {
+                scale_fixed: 180_000,
+                ..live("eDP-1", "Laptop Panel (eDP-1)", 1920, 1200, -1280, 0)
+            },
+        );
+        assert_eq!(
+            mons.on_done(2, now + Duration::from_secs(30)),
+            DoneOutcome::LiveEditKept { set_key: key }
+        );
+        assert!(mons.pending_apply.is_none());
     }
 }

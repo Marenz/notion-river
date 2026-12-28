@@ -383,7 +383,9 @@ impl WindowManager {
         let mut tiled_resizes: Vec<TiledResizeCmd> = Vec::new();
         let mut float_resizes: Vec<FloatResizeCmd> = Vec::new();
 
-        for s in self.seats.values_mut().filter(|s| !s.op_release) {
+        // Process deltas for all seats — including a seat releasing on this
+        // cycle so the final OpDelta arriving with OpRelease is never dropped.
+        for s in self.seats.values_mut() {
             let ddx = s.op_dx - s.op_prev_dx;
             let ddy = s.op_dy - s.op_prev_dy;
             s.op_prev_dx = s.op_dx;
