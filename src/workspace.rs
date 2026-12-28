@@ -127,377 +127,6 @@ pub(crate) fn find_preferred_output_ranked(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{find_preferred_output, Output, OutputId, WorkspaceManager};
-    use crate::config::{OutputSpec, WorkspaceConfig};
-
-    fn output(id: u64, x: i32, y: i32, width: i32, height: i32) -> Output {
-        let mut output = Output::new(OutputId(id));
-        output.width = width;
-        output.height = height;
-        output.x = x;
-        output.y = y;
-        output
-    }
-
-    fn named_output(
-        id: u64,
-        name: &str,
-        desc: &str,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) -> Output {
-        let mut o = output(id, x, y, width, height);
-        o.name = Some(name.to_owned());
-        o.description = Some(desc.to_owned());
-        o
-    }
-
-    fn ws(name: &str, output: Option<OutputSpec>) -> WorkspaceConfig {
-        WorkspaceConfig {
-            name: name.to_owned(),
-            output,
-            initial_layout: None,
-        }
-    }
-
-    fn three_workspace_setup() -> WorkspaceManager {
-        let configs = vec![
-            ws("main", Some(OutputSpec::Single("center".into()))),
-            ws("secondary", Some(OutputSpec::Single("center".into()))),
-            ws("utility", Some(OutputSpec::Single("center".into()))),
-            ws(
-                "social",
-                Some(OutputSpec::Fallback(vec![
-                    "portrait".into(),
-                    "laptop".into(),
-                ])),
-            ),
-            ws("work", Some(OutputSpec::Single("laptop".into()))),
-            ws(
-                "term",
-                Some(OutputSpec::Fallback(vec![
-                    "portrait".into(),
-                    "laptop".into(),
-                ])),
-            ),
-        ];
-        WorkspaceManager::new(&configs, 0.5)
-    }
-
-    fn workspace_for(wm: &WorkspaceManager, oid: OutputId) -> Option<&str> {
-        wm.workspaces
-            .iter()
-            .find(|w| w.active_output == Some(oid))
-            .map(|w| w.name.as_str())
-    }
-
-    #[test]
-    fn center_prefers_horizontal_middle_over_portrait() {
-        let outputs = vec![
-            output(1, 0, 1692, 1280, 800),
-            output(2, 1280, 611, 2560, 1440),
-            output(3, 3840, 0, 1440, 2560),
-        ];
-
-        let preferred = find_preferred_output(&["center".to_owned()], &outputs);
-
-        assert_eq!(preferred, Some(OutputId(2)));
-    }
-
-    #[test]
-    fn first_assignment_uses_preferred_outputs() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
-            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
-        ];
-        wm.reassign_outputs();
-
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
-    }
-
-    fn live_move_setup() -> WorkspaceManager {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG main", 1280, 611, 2560, 1440),
-            named_output(30, "DP-10", "LG portrait", 3840, 0, 1440, 2560),
-        ];
-        wm.reassign_outputs();
-        wm
-    }
-
-    #[test]
-    fn live_move_only_replaces_destination_without_changing_defaults() {
-        let mut wm = live_move_setup();
-        let preferences: Vec<_> = wm.workspaces.iter()
-            .map(|w| w.preferred_output.clone()).collect();
-        let frames = wm.workspace_by_name("term").unwrap().root.all_frame_ids();
-
-        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
-
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
-        assert!(wm.workspace_by_name("work").unwrap().active_output.is_none());
-        assert_eq!(wm.focused_workspace().name, "term");
-        assert_eq!(wm.workspaces.iter().map(|w| w.preferred_output.clone())
-            .collect::<Vec<_>>(), preferences);
-        assert_eq!(wm.workspace_by_name("term").unwrap().root.all_frame_ids(), frames);
-    }
-
-    #[test]
-    fn moving_visible_workspace_does_not_swap_or_fill_vacated_output() {
-        let mut wm = live_move_setup();
-        wm.move_workspace_to_output(Some("social"), "eDP-1").unwrap();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("social"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), None);
-        assert!(!wm.output_workspace.contains_key(&OutputId(30)));
-        assert!(wm.workspace_by_name("work").unwrap().active_output.is_none());
-    }
-
-    #[test]
-    fn moved_workspace_returns_to_live_destination_when_switched_back() {
-        let mut wm = live_move_setup();
-        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
-        wm.switch_workspace("work");
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        wm.switch_workspace("term");
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
-    }
-
-    #[test]
-    fn live_move_survives_unrelated_hotplug_but_not_destination_disconnect() {
-        let mut wm = live_move_setup();
-        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
-        wm.remove_output(OutputId(20));
-        wm.reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
-        wm.remove_output(OutputId(10));
-        wm.reassign_outputs();
-        wm.switch_workspace("term");
-        assert_eq!(workspace_for(&wm, OutputId(30)), Some("term"));
-        assert!(!wm.moved_outputs.contains_key(&wm.focused_workspace));
-    }
-
-    #[test]
-    fn live_move_errors_leave_all_assignments_and_focus_untouched() {
-        let mut wm = live_move_setup();
-        let assignments = wm.output_workspace.clone();
-        let focus = wm.focused_workspace;
-        assert!(wm.move_workspace_to_output(Some("missing"), "laptop").is_err());
-        assert!(wm.move_workspace_to_output(Some("term"), "DP-404").is_err());
-        wm.output_mut(OutputId(10)).unwrap().removed = true;
-        assert!(wm.move_workspace_to_output(Some("term"), "laptop").is_err());
-        assert_eq!(wm.output_workspace, assignments);
-        assert_eq!(wm.focused_workspace, focus);
-        assert!(wm.moved_outputs.is_empty());
-    }
-
-    #[test]
-    fn live_move_focused_workspace_and_same_output_are_supported() {
-        let mut wm = live_move_setup();
-        wm.switch_workspace("social");
-        wm.move_workspace_to_output(None, "1280,611").unwrap();
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("social"));
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        let assignments = wm.output_workspace.clone();
-        wm.move_workspace_to_output(None, "DP-2").unwrap();
-        assert_eq!(wm.output_workspace, assignments);
-    }
-
-    #[test]
-    fn unplugging_a_monitor_keeps_others_unchanged() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
-            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
-        ];
-        wm.reassign_outputs();
-
-        // Unplug the portrait monitor.
-        wm.remove_output(OutputId(30));
-        wm.reassign_outputs();
-
-        // The two remaining monitors should keep what they had.
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        // The portrait workspace is invisible but still exists.
-        assert!(wm
-            .workspaces
-            .iter()
-            .find(|w| w.name == "social")
-            .is_some_and(|w| w.active_output.is_none()));
-    }
-
-    #[test]
-    fn replugging_restores_preferred_workspace() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
-            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
-        ];
-        wm.reassign_outputs();
-
-        // Unplug portrait.
-        wm.remove_output(OutputId(30));
-        wm.reassign_outputs();
-        assert!(workspace_for(&wm, OutputId(30)).is_none());
-
-        // Replug — same physical monitor, fresh wayland id (40 instead of 30).
-        wm.outputs.push(named_output(
-            40,
-            "DP-10",
-            "LG 507NTFALB971",
-            3840,
-            0,
-            1440,
-            2560,
-        ));
-        wm.reassign_outputs();
-
-        assert_eq!(workspace_for(&wm, OutputId(40)), Some("social"));
-    }
-
-    #[test]
-    fn maybe_reassign_skips_when_set_unchanged() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
-        ];
-        wm.maybe_reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-
-        // User manually moves a workspace.
-        wm.workspaces[0].active_output = Some(OutputId(20)); // pretend swap
-        wm.workspaces[1].active_output = Some(OutputId(10));
-        wm.output_workspace.insert(OutputId(20), super::WorkspaceId(0));
-        wm.output_workspace.insert(OutputId(10), super::WorkspaceId(1));
-
-        // Same set of monitors -> no reassignment, manual layout preserved.
-        wm.maybe_reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("secondary"));
-    }
-
-    #[test]
-    fn duplicate_edid_second_monitor_triggers_reassignment() {
-        let mut wm = three_workspace_setup();
-        wm.outputs = vec![named_output(
-            10,
-            "DP-1",
-            "Generic 4K Monitor",
-            0,
-            0,
-            3840,
-            2160,
-        )];
-        wm.maybe_reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("main"));
-
-        // Plug in an identical second monitor with the exact same EDID string.
-        wm.outputs.push(named_output(
-            20,
-            "DP-2",
-            "Generic 4K Monitor",
-            3840,
-            0,
-            3840,
-            2160,
-        ));
-        wm.maybe_reassign_outputs();
-        assert!(workspace_for(&wm, OutputId(20)).is_some());
-    }
-
-    #[test]
-    fn auto_created_workspace_has_valid_focused_frame() {
-        let mut wm = WorkspaceManager::new(&[ws("main", None)], 0.5);
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1920, 1080),
-            named_output(20, "DP-2", "LG 503NTWG54001", 1920, 0, 2560, 1440),
-        ];
-        wm.reassign_outputs();
-
-        let auto_ws = wm
-            .workspaces
-            .iter()
-            .find(|w| w.auto_created)
-            .expect("second output should get an auto workspace");
-        assert!(
-            auto_ws.root.find_frame(auto_ws.focused_frame).is_some(),
-            "auto workspace focused_frame {:?} must exist in its split tree",
-            auto_ws.focused_frame
-        );
-    }
-
-    #[test]
-    fn reassign_heals_hidden_focused_workspace() {
-        let mut wm = three_workspace_setup();
-        // Only laptop connected -> "main" wins the single monitor; "social" (idx 3) is hidden.
-        wm.outputs = vec![named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1280, 800)];
-        wm.focused_workspace = super::WorkspaceId(3); // "social"
-        wm.reassign_outputs();
-        assert_eq!(wm.focused_workspace().name, "main");
-        assert_eq!(wm.focused_workspace().active_output, Some(OutputId(10)));
-    }
-
-    #[test]
-    fn empty_workspace_config_synthesizes_default_workspace() {
-        let wm = WorkspaceManager::new(&[], 0.5);
-        assert_eq!(wm.workspaces.len(), 1);
-        assert_eq!(wm.focused_workspace().name, "main");
-    }
-
-    #[test]
-    fn switch_workspace_without_outputs_does_not_fabricate_output_zero() {
-        let mut wm = three_workspace_setup();
-        wm.switch_workspace("social");
-        assert!(wm.workspace_by_name("social").unwrap().active_output.is_none());
-        assert!(!wm.output_workspace.contains_key(&OutputId(0)));
-    }
-
-    #[test]
-    fn reassign_deferred_until_description_arrives() {
-        let mut wm = three_workspace_setup();
-        let mut external = output(20, 1280, 611, 3840, 2160);
-        external.name = Some("DP-3".to_owned());
-        wm.outputs = vec![
-            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
-            external,
-        ];
-
-        assert!(wm.all_outputs_have_geometry());
-        assert!(!wm.all_outputs_have_stable_identity());
-
-        wm.maybe_reassign_outputs();
-        assert!(wm.output_workspace.is_empty());
-        assert!(wm.workspaces.iter().all(|ws| ws.active_output.is_none()));
-
-        wm.output_mut(OutputId(20)).unwrap().description =
-            Some("LG Electronics LG HDR 4K 503NTWG54001".to_owned());
-
-        assert!(wm.all_outputs_have_stable_identity());
-
-        wm.maybe_reassign_outputs();
-        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
-        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
-    }
-}
-
 /// Identifier for an output (monitor), using the River object id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OutputId(pub u64);
@@ -1097,5 +726,376 @@ impl WorkspaceManager {
             .iter()
             .filter(|w| w.active_output.is_some())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_preferred_output, Output, OutputId, WorkspaceManager};
+    use crate::config::{OutputSpec, WorkspaceConfig};
+
+    fn output(id: u64, x: i32, y: i32, width: i32, height: i32) -> Output {
+        let mut output = Output::new(OutputId(id));
+        output.width = width;
+        output.height = height;
+        output.x = x;
+        output.y = y;
+        output
+    }
+
+    fn named_output(
+        id: u64,
+        name: &str,
+        desc: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Output {
+        let mut o = output(id, x, y, width, height);
+        o.name = Some(name.to_owned());
+        o.description = Some(desc.to_owned());
+        o
+    }
+
+    fn ws(name: &str, output: Option<OutputSpec>) -> WorkspaceConfig {
+        WorkspaceConfig {
+            name: name.to_owned(),
+            output,
+            initial_layout: None,
+        }
+    }
+
+    fn three_workspace_setup() -> WorkspaceManager {
+        let configs = vec![
+            ws("main", Some(OutputSpec::Single("center".into()))),
+            ws("secondary", Some(OutputSpec::Single("center".into()))),
+            ws("utility", Some(OutputSpec::Single("center".into()))),
+            ws(
+                "social",
+                Some(OutputSpec::Fallback(vec![
+                    "portrait".into(),
+                    "laptop".into(),
+                ])),
+            ),
+            ws("work", Some(OutputSpec::Single("laptop".into()))),
+            ws(
+                "term",
+                Some(OutputSpec::Fallback(vec![
+                    "portrait".into(),
+                    "laptop".into(),
+                ])),
+            ),
+        ];
+        WorkspaceManager::new(&configs, 0.5)
+    }
+
+    fn workspace_for(wm: &WorkspaceManager, oid: OutputId) -> Option<&str> {
+        wm.workspaces
+            .iter()
+            .find(|w| w.active_output == Some(oid))
+            .map(|w| w.name.as_str())
+    }
+
+    #[test]
+    fn center_prefers_horizontal_middle_over_portrait() {
+        let outputs = vec![
+            output(1, 0, 1692, 1280, 800),
+            output(2, 1280, 611, 2560, 1440),
+            output(3, 3840, 0, 1440, 2560),
+        ];
+
+        let preferred = find_preferred_output(&["center".to_owned()], &outputs);
+
+        assert_eq!(preferred, Some(OutputId(2)));
+    }
+
+    #[test]
+    fn first_assignment_uses_preferred_outputs() {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
+            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
+        ];
+        wm.reassign_outputs();
+
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
+    }
+
+    fn live_move_setup() -> WorkspaceManager {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            named_output(20, "DP-2", "LG main", 1280, 611, 2560, 1440),
+            named_output(30, "DP-10", "LG portrait", 3840, 0, 1440, 2560),
+        ];
+        wm.reassign_outputs();
+        wm
+    }
+
+    #[test]
+    fn live_move_only_replaces_destination_without_changing_defaults() {
+        let mut wm = live_move_setup();
+        let preferences: Vec<_> = wm.workspaces.iter()
+            .map(|w| w.preferred_output.clone()).collect();
+        let frames = wm.workspace_by_name("term").unwrap().root.all_frame_ids();
+
+        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
+
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
+        assert!(wm.workspace_by_name("work").unwrap().active_output.is_none());
+        assert_eq!(wm.focused_workspace().name, "term");
+        assert_eq!(wm.workspaces.iter().map(|w| w.preferred_output.clone())
+            .collect::<Vec<_>>(), preferences);
+        assert_eq!(wm.workspace_by_name("term").unwrap().root.all_frame_ids(), frames);
+    }
+
+    #[test]
+    fn moving_visible_workspace_does_not_swap_or_fill_vacated_output() {
+        let mut wm = live_move_setup();
+        wm.move_workspace_to_output(Some("social"), "eDP-1").unwrap();
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("social"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        assert_eq!(workspace_for(&wm, OutputId(30)), None);
+        assert!(!wm.output_workspace.contains_key(&OutputId(30)));
+        assert!(wm.workspace_by_name("work").unwrap().active_output.is_none());
+    }
+
+    #[test]
+    fn moved_workspace_returns_to_live_destination_when_switched_back() {
+        let mut wm = live_move_setup();
+        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
+        wm.switch_workspace("work");
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        wm.switch_workspace("term");
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
+        assert_eq!(workspace_for(&wm, OutputId(30)), Some("social"));
+    }
+
+    #[test]
+    fn live_move_survives_unrelated_hotplug_but_not_destination_disconnect() {
+        let mut wm = live_move_setup();
+        wm.move_workspace_to_output(Some("term"), "laptop").unwrap();
+        wm.remove_output(OutputId(20));
+        wm.reassign_outputs();
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("term"));
+        wm.remove_output(OutputId(10));
+        wm.reassign_outputs();
+        wm.switch_workspace("term");
+        assert_eq!(workspace_for(&wm, OutputId(30)), Some("term"));
+        assert!(!wm.moved_outputs.contains_key(&wm.focused_workspace));
+    }
+
+    #[test]
+    fn live_move_errors_leave_all_assignments_and_focus_untouched() {
+        let mut wm = live_move_setup();
+        let assignments = wm.output_workspace.clone();
+        let focus = wm.focused_workspace;
+        assert!(wm.move_workspace_to_output(Some("missing"), "laptop").is_err());
+        assert!(wm.move_workspace_to_output(Some("term"), "DP-404").is_err());
+        wm.output_mut(OutputId(10)).unwrap().removed = true;
+        assert!(wm.move_workspace_to_output(Some("term"), "laptop").is_err());
+        assert_eq!(wm.output_workspace, assignments);
+        assert_eq!(wm.focused_workspace, focus);
+        assert!(wm.moved_outputs.is_empty());
+    }
+
+    #[test]
+    fn live_move_focused_workspace_and_same_output_are_supported() {
+        let mut wm = live_move_setup();
+        wm.switch_workspace("social");
+        wm.move_workspace_to_output(None, "1280,611").unwrap();
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("social"));
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        let assignments = wm.output_workspace.clone();
+        wm.move_workspace_to_output(None, "DP-2").unwrap();
+        assert_eq!(wm.output_workspace, assignments);
+    }
+
+    #[test]
+    fn unplugging_a_monitor_keeps_others_unchanged() {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
+            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
+        ];
+        wm.reassign_outputs();
+
+        // Unplug the portrait monitor.
+        wm.remove_output(OutputId(30));
+        wm.reassign_outputs();
+
+        // The two remaining monitors should keep what they had.
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        // The portrait workspace is invisible but still exists.
+        assert!(wm
+            .workspaces
+            .iter()
+            .find(|w| w.name == "social")
+            .is_some_and(|w| w.active_output.is_none()));
+    }
+
+    #[test]
+    fn replugging_restores_preferred_workspace() {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
+            named_output(30, "DP-10", "LG 507NTFALB971", 3840, 0, 1440, 2560),
+        ];
+        wm.reassign_outputs();
+
+        // Unplug portrait.
+        wm.remove_output(OutputId(30));
+        wm.reassign_outputs();
+        assert!(workspace_for(&wm, OutputId(30)).is_none());
+
+        // Replug — same physical monitor, fresh wayland id (40 instead of 30).
+        wm.outputs.push(named_output(
+            40,
+            "DP-10",
+            "LG 507NTFALB971",
+            3840,
+            0,
+            1440,
+            2560,
+        ));
+        wm.reassign_outputs();
+
+        assert_eq!(workspace_for(&wm, OutputId(40)), Some("social"));
+    }
+
+    #[test]
+    fn maybe_reassign_skips_when_set_unchanged() {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1280, 611, 2560, 1440),
+        ];
+        wm.maybe_reassign_outputs();
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+
+        // User manually moves a workspace.
+        wm.workspaces[0].active_output = Some(OutputId(20)); // pretend swap
+        wm.workspaces[1].active_output = Some(OutputId(10));
+        wm.output_workspace.insert(OutputId(20), super::WorkspaceId(0));
+        wm.output_workspace.insert(OutputId(10), super::WorkspaceId(1));
+
+        // Same set of monitors -> no reassignment, manual layout preserved.
+        wm.maybe_reassign_outputs();
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("secondary"));
+    }
+
+    #[test]
+    fn duplicate_edid_second_monitor_triggers_reassignment() {
+        let mut wm = three_workspace_setup();
+        wm.outputs = vec![named_output(
+            10,
+            "DP-1",
+            "Generic 4K Monitor",
+            0,
+            0,
+            3840,
+            2160,
+        )];
+        wm.maybe_reassign_outputs();
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("main"));
+
+        // Plug in an identical second monitor with the exact same EDID string.
+        wm.outputs.push(named_output(
+            20,
+            "DP-2",
+            "Generic 4K Monitor",
+            3840,
+            0,
+            3840,
+            2160,
+        ));
+        wm.maybe_reassign_outputs();
+        assert!(workspace_for(&wm, OutputId(20)).is_some());
+    }
+
+    #[test]
+    fn auto_created_workspace_has_valid_focused_frame() {
+        let mut wm = WorkspaceManager::new(&[ws("main", None)], 0.5);
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1920, 1080),
+            named_output(20, "DP-2", "LG 503NTWG54001", 1920, 0, 2560, 1440),
+        ];
+        wm.reassign_outputs();
+
+        let auto_ws = wm
+            .workspaces
+            .iter()
+            .find(|w| w.auto_created)
+            .expect("second output should get an auto workspace");
+        assert!(
+            auto_ws.root.find_frame(auto_ws.focused_frame).is_some(),
+            "auto workspace focused_frame {:?} must exist in its split tree",
+            auto_ws.focused_frame
+        );
+    }
+
+    #[test]
+    fn reassign_heals_hidden_focused_workspace() {
+        let mut wm = three_workspace_setup();
+        // Only laptop connected -> "main" wins the single monitor; "social" (idx 3) is hidden.
+        wm.outputs = vec![named_output(10, "eDP-1", "Sharp 0x1515", 0, 0, 1280, 800)];
+        wm.focused_workspace = super::WorkspaceId(3); // "social"
+        wm.reassign_outputs();
+        assert_eq!(wm.focused_workspace().name, "main");
+        assert_eq!(wm.focused_workspace().active_output, Some(OutputId(10)));
+    }
+
+    #[test]
+    fn empty_workspace_config_synthesizes_default_workspace() {
+        let wm = WorkspaceManager::new(&[], 0.5);
+        assert_eq!(wm.workspaces.len(), 1);
+        assert_eq!(wm.focused_workspace().name, "main");
+    }
+
+    #[test]
+    fn switch_workspace_without_outputs_does_not_fabricate_output_zero() {
+        let mut wm = three_workspace_setup();
+        wm.switch_workspace("social");
+        assert!(wm.workspace_by_name("social").unwrap().active_output.is_none());
+        assert!(!wm.output_workspace.contains_key(&OutputId(0)));
+    }
+
+    #[test]
+    fn reassign_deferred_until_description_arrives() {
+        let mut wm = three_workspace_setup();
+        let mut external = output(20, 1280, 611, 3840, 2160);
+        external.name = Some("DP-3".to_owned());
+        wm.outputs = vec![
+            named_output(10, "eDP-1", "Sharp 0x1515", 0, 1692, 1280, 800),
+            external,
+        ];
+
+        assert!(wm.all_outputs_have_geometry());
+        assert!(!wm.all_outputs_have_stable_identity());
+
+        wm.maybe_reassign_outputs();
+        assert!(wm.output_workspace.is_empty());
+        assert!(wm.workspaces.iter().all(|ws| ws.active_output.is_none()));
+
+        wm.output_mut(OutputId(20)).unwrap().description =
+            Some("LG Electronics LG HDR 4K 503NTWG54001".to_owned());
+
+        assert!(wm.all_outputs_have_stable_identity());
+
+        wm.maybe_reassign_outputs();
+        assert_eq!(workspace_for(&wm, OutputId(10)), Some("work"));
+        assert_eq!(workspace_for(&wm, OutputId(20)), Some("main"));
     }
 }

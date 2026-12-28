@@ -30,7 +30,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-          submodules: recursive
 
       - name: Install build dependencies
         run: |
@@ -43,23 +42,13 @@ jobs:
             libxkbcommon-dev \
             libfreetype-dev \
             dpkg-dev \
-            fakeroot \
-            debhelper \
-            libwlroots-dev \
-            libevdev-dev \
-            libinput-dev \
-            libegl-dev \
-            libpixman-1-dev \
-            libxcursor-dev \
-            wayland-protocols \
-            xwayland
+            fakeroot
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      # River is not bundled: the pinned release needs Zig 0.16 and wlroots
-      # 0.20, which Ubuntu 24.04 does not provide.
+      # River is not bundled in the .deb: any River 0.4.0+ works separately.
 
       - name: Build notion-river
         run: cargo build --release
@@ -130,7 +119,7 @@ jobs:
            implements static tiling from the Notion WM. The screen layout is a
            persistent wireframe of frames that exist independently of windows.
            .
-           Requires the River compositor 0.5.1 to be installed separately.
+           Requires the River compositor (0.4.0+) to be installed separately.
           EOF
 
           # Remove leading whitespace from heredoc

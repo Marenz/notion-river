@@ -100,7 +100,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 
 ### Requirements
 
-- [River](https://codeberg.org/river/river) 0.4.x+ (uses `river-window-management-v1` protocol)
+- [River](https://codeberg.org/river/river) 0.4.0+ (uses `river-window-management-v1`; tested up to 0.5.2, no specific version pin needed)
 - Rust 1.85+ (Edition 2024)
 - `waybar` for status bar
 - `foot` or another Wayland terminal
@@ -116,6 +116,13 @@ the [GitHub Releases page](https://github.com/Marenz/notion-river/releases).
 sudo dpkg -i notion-river_*_amd64.deb
 sudo zypper in notion-river-*.x86_64.rpm
 ```
+
+- **`.deb`, tarball, and source builds** do not bundle River and do not need the
+  `vendor/river` submodule — install your distribution's `river` package (0.4.0+,
+  such as Arch's `river` 0.5.2) or build upstream River directly.
+- **openSUSE Tumbleweed `.rpm`** bundles a patched River build (from
+  `vendor/river` + `patches/river/`) because Tumbleweed's official repositories
+  do not ship River.
 
 To build from source instead:
 

@@ -140,7 +140,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     event_queue.roundtrip(&mut app_data)?;
 
     if app_data.river_wm.is_none() {
-        log::error!("river_window_manager_v1 global not found. Is River (0.4.x) running?");
+        log::error!("river_window_manager_v1 global not found. Is River (0.4+) running?");
         std::process::exit(1);
     }
 
