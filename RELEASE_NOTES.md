@@ -2,7 +2,7 @@
 
 ## Summary
 
-<!-- Here goes a general summary of what this release is about -->
+Bug-fix and packaging release: removes the strict River version pin outside the Tumbleweed RPM, restores monitor layouts reliably after hotplug/standby, clips overflowing tiled windows to their frames, fixes interactive pointer resize completion and post-map sizing for Qt6/Telegram, and aligns tab bars flush with frame borders.
 
 ## Upgrading
 
