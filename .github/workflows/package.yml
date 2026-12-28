@@ -42,8 +42,7 @@ jobs:
             libxkbcommon-dev \
             libfreetype-dev \
             dpkg-dev \
-            fakeroot \
-            debhelper
+            fakeroot
 
       - uses: dtolnay/rust-toolchain@stable
 

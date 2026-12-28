@@ -24,7 +24,8 @@ fi
 # Start River with notion-river
 RIVER_BIN="${RIVER_BIN:-$HOME/Projects/notion-river/vendor/river/zig-out/bin/river}"
 if [ ! -x "$RIVER_BIN" ]; then
-    RIVER_BIN="$(command -v river)"
+    RIVER_BIN="$(command -v river || true)"
+    [ -n "$RIVER_BIN" ] || { echo "ERROR: no river binary (set RIVER_BIN)" >&2; exit 1; }
 fi
 
 WAYLAND_DISPLAY=wayland-1 \

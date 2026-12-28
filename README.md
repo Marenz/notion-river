@@ -100,7 +100,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 
 ### Requirements
 
-- [River](https://codeberg.org/river/river) 0.4.0+ (uses `river-window-management-v1` v4+ protocol negotiation; works with 0.4.x and 0.5.x including 0.5.2 — no specific River version pin is needed)
+- [River](https://codeberg.org/river/river) 0.4.0+ (uses `river-window-management-v1`; tested up to 0.5.2, no specific version pin needed)
 - Rust 1.85+ (Edition 2024)
 - `waybar` for status bar
 - `foot` or another Wayland terminal
