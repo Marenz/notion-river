@@ -1,5 +1,5 @@
 #!/bin/sh
-# River 0.4.x init script — launched via: river -c ~/.config/river/init
+# River 0.4+ init script — launched via: river -c ~/.config/river/init
 # This runs as a child of River, so WAYLAND_DISPLAY is set.
 
 # ── Environment ──

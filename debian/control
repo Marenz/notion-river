@@ -39,4 +39,4 @@ Description: Notion/Ion3-style static tiling window manager for River
  Windows are placed into frames as tabs. Opening/closing windows never
  changes the layout — only explicit user actions (split/unsplit) do.
  .
- Requires the River compositor (0.4.x+) to be installed separately.
+ Requires the River compositor (0.4.0+) to be installed separately.

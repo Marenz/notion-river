@@ -22,16 +22,22 @@ if ! pgrep -x weston > /dev/null; then
 fi
 
 # Start River with notion-river
+RIVER_BIN="${RIVER_BIN:-$HOME/Projects/notion-river/vendor/river/zig-out/bin/river}"
+if [ ! -x "$RIVER_BIN" ]; then
+    RIVER_BIN="$(command -v river)"
+fi
+
 WAYLAND_DISPLAY=wayland-1 \
 XKB_DEFAULT_LAYOUT=de \
 XKB_DEFAULT_VARIANT=neo \
 XKB_DEFAULT_MODEL=pc105 \
-~/Projects/notion-river/vendor/river/zig-out/bin/river \
+"$RIVER_BIN" \
   -c ~/Projects/notion-river/target/release/notion-river \
   -no-xwayland 2>/tmp/river.log &
+river_pid=$!
 sleep 3
 
-if ! pgrep -f "vendor/river/zig-out/bin/river" > /dev/null; then
+if ! kill -0 "$river_pid" 2>/dev/null; then
     echo "ERROR: river failed to start"
     tail -5 /tmp/river.log
     exit 1

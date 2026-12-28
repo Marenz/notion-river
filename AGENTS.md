@@ -1,10 +1,10 @@
 # notion-river
 
-Notion/Ion3-style static tiling window manager for the River Wayland compositor (0.4.x+).
+Notion/Ion3-style static tiling window manager for the River Wayland compositor (0.4+).
 
 ## Project Overview
 
-A window manager process for River 0.4.x that implements "static tiling" from the Notion WM: the screen layout is a persistent wireframe of frames that exist independently of windows. Windows are placed into frames as tabs. Opening/closing windows never changes the layout — only explicit user actions (split/unsplit) do.
+A window manager process for River 0.4+ that implements "static tiling" from the Notion WM: the screen layout is a persistent wireframe of frames that exist independently of windows. Windows are placed into frames as tabs. Opening/closing windows never changes the layout — only explicit user actions (split/unsplit) do.
 
 ## Build / Test / Run
 
@@ -21,13 +21,22 @@ After installing, press `Super+Shift+R` inside River to restart the WM with the 
 
 ### Native (from TTY / login manager)
 
-River is pinned as the `vendor/river` submodule and built with XWayland support.
-The current pin is v0.5.1, which requires Zig 0.16 and wlroots 0.20. openSUSE
-Tumbleweed and OBS currently stop at Zig 0.15.2, so the verified upstream Zig
-0.16.0 release lives at `~/.local/opt/zig-x86_64-linux-0.16.0`; do not replace
-the distro Zig on PATH globally. River v0.5.2 only moves to Zig 0.17.1 (no
-functional changes); bumping past v0.5.1 means updating the toolchain here, in
-CI and in both specs.
+`notion-river` itself does not require a pinned River version: it negotiates
+protocol versions dynamically (`river_window_manager_v1` v4..v5,
+`river_xkb_bindings_v1` v2..v3) and works with any River 0.4.0+ (including
+distro packages such as Arch's River 0.5.2). Source builds and the `.deb`
+package do not need `vendor/river`.
+
+The `vendor/river` submodule (built with XWayland support) exists solely to
+bundle a patched River build in the openSUSE Tumbleweed `.rpm` (Tumbleweed's
+official repositories do not ship River) and for local builds carrying
+`patches/river/`. The current bundled pin is v0.5.1, which requires Zig 0.16
+and wlroots 0.20. openSUSE Tumbleweed and OBS currently stop at Zig 0.15.2, so
+the verified upstream Zig 0.16.0 release lives at
+`~/.local/opt/zig-x86_64-linux-0.16.0`; do not replace the distro Zig on PATH
+globally. River v0.5.2 only moves to Zig 0.17.1 (no functional changes);
+bumping the bundled pin past v0.5.1 means updating the toolchain here, in CI,
+and in `notion-river.spec`.
 
 ```sh
 PATH="$HOME/.local/opt/zig-x86_64-linux-0.16.0:$PATH" \
@@ -267,8 +276,8 @@ Every PR keeps the user-facing docs true **in the same PR**; never leave it for 
 - XWayland support requires rebuilding River with `-Dxwayland`. Some apps (Steam) need it.
 - Monitor configuration is **fully owned by notion-river**. Do **not** install kanshi or any external `wlr-output-management` client. Two clients fighting over the same protocol = the layout-loss-on-replug bug we spent over a month chasing. Use `wdisplays-rs` (our Rust port, https://github.com/Marenz/wdisplays-rs, local checkout `~/Projects/wdisplays-conv-rust`, binary `wdisplays-rs` in packages) or upstream `wdisplays` for one-shot interactive edits — notion-river keeps them for the session; `notion-ctl save-monitors` persists them.
 - **rofi on the wrong monitor**: notion-river advertises every output at position `0,0` to layer-shell clients, so rofi-wayland cannot place itself by coordinates and always opens on the same output. Target the focused output **by name** with `-m <output>` (rofi-wayland accepts output names). `notion-rofi-launch` resolves it from `notion-ctl list-workspaces`. Negative `-m` indices (`-1` focused-monitor etc.) do not reliably follow notion-river focus.
-- **rofi must use the custom script-modi, not its built-in window modi**: River (v0.4.7 through at least v0.5.1) advertises both `ext-foreign-toplevel-list-v1` and a deliberately partial `zwlr_foreign_toplevel_manager_v1`. The ext protocol cannot activate windows; the wlr subset ignores activation requests. rofi binds both, destroys the ext object, and keeps wlr, so its built-in window list displays entries but silently fails to focus them. `notion-rofi-launch` uses `notion-rofi-window-mode`, which owns one combined window+app list and routes focus through `notion-ctl`; this works with stock rofi and binds neither foreign-toplevel protocol. Do not put the script-modi inside `combi`: rofi swallows its selection callback.
-- **Build River with `-Dcpu=baseline` for packages**: `zig build` targets the build machine's CPU by default. Until 0.9.0 the RPM's River was built for whatever CPU the CI runner had: 0.8.0, 0.8.2 and 0.9.0 contain AVX-512, so `/usr/bin/river` died with SIGILL ("Illegal instruction") on ordinary desktop CPUs (e.g. sleek's i7-12700H). Both specs pass `-Dcpu=baseline`; check a built binary with `objdump -d river | rg -c '%zmm'` (must be 0). Local builds for this machine may stay native.
+- **rofi must use the custom script-modi, not its built-in window modi**: River (0.4+) advertises both `ext-foreign-toplevel-list-v1` and a deliberately partial `zwlr_foreign_toplevel_manager_v1`. The ext protocol cannot activate windows; the wlr subset ignores activation requests. rofi binds both, destroys the ext object, and keeps wlr, so its built-in window list displays entries but silently fails to focus them. `notion-rofi-launch` uses `notion-rofi-window-mode`, which owns one combined window+app list and routes focus through `notion-ctl`; this works with stock rofi and binds neither foreign-toplevel protocol. Do not put the script-modi inside `combi`: rofi swallows its selection callback.
+- **Build River with `-Dcpu=baseline` for packages**: `zig build` targets the build machine's CPU by default. Until 0.9.0 the RPM's River was built for whatever CPU the CI runner had: 0.8.0, 0.8.2 and 0.9.0 contain AVX-512, so `/usr/bin/river` died with SIGILL ("Illegal instruction") on ordinary desktop CPUs (e.g. sleek's i7-12700H). `notion-river.spec` passes `-Dcpu=baseline`; check a built binary with `objdump -d river | rg -c '%zmm'` (must be 0). Local builds for this machine may stay native.
 - **RPM ships `/usr/bin/river`**: `notion-river.spec` builds the pinned River and must list it as a regular file. Until 0.7.3 it was `%ghost` (left over from when the River build was optional), so the RPM never installed River and a stale `/usr/bin/river` from older packages survived upgrades. The `.deb` still does not bundle River.
 - **`gtk-launch` and IDs ending in `.desktop`**: `gtk-launch` appends `.desktop` only when the argument lacks that suffix, so `gtk-launch org.telegram.desktop` fails with "no such application". `notion-rofi-window-mode` therefore always passes `<desktop-id>.desktop`.
 - **`commands.launcher` is read once at startup** (`window_actions.rs` clones `self.config.commands.launcher`), not hot-reloaded. After editing the launcher line, restart notion-river (`Super+Shift+R`) for it to take effect.
