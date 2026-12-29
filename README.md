@@ -414,6 +414,7 @@ notion-ctl move-workspace DP-2                  # Move the focused workspace
 notion-ctl subscribe-workspaces                 # Stream all workspace state changes (waybar)
 notion-ctl subscribe-workspace <name>           # Stream single workspace state (waybar)
 notion-ctl subscribe-output <output>            # Stream state for one output
+notion-ctl subscribe-modifiers <modifiers>      # Stream modifier press/release events
 notion-ctl bind <app_id> <ws> <frame> [WxH]    # Bind app to frame
 notion-ctl unbind <app_id>                      # Remove binding
 notion-ctl set-fixed-dimensions <app_id> <WxH|clear> # Set or clear fixed window size
@@ -453,6 +454,39 @@ Instead of polling, waybar modules use `subscribe-workspace` for zero-overhead u
     "on-click": "notion-ctl switch-workspace main"
 }
 ```
+
+### Modifier subscriptions
+
+`notion-ctl subscribe-modifiers <name>` streams JSON lines whenever the selected
+modifiers are pressed or released:
+
+```sh
+notion-ctl subscribe-modifiers leader
+notion-ctl subscribe-modifiers super,secondary_leader,ctrl
+```
+
+Each line has the form:
+
+```json
+{"state":"pressed","type":"leader","key":"super"}
+{"state":"released","type":"leader","key":"super"}
+```
+
+- `state`: `"pressed"` or `"released"`
+- `type`: `"leader"`, `"secondary_leader"`, or `"none"`
+- `key`: canonical modifier name (`shift`, `ctrl`, `alt`, `mod3`, `super`, `mod5`)
+
+Valid names are the individual modifiers `shift`, `ctrl`/`control`, `alt`/`mod1`,
+`super`/`mod4`/`logo`, `mod3`, and `mod5`, plus the functional names `leader` and
+`secondary_leader`. Comma-separated combinations are accepted; duplicates and
+aliases collapse to the same modifier. For a combined leader such as
+`leader = "ctrl+alt"`, `leader` reports pressed only when both keys are held
+simultaneously, and released when either key is released. A modifier that is
+neither leader nor secondary leader reports type `"none"`.
+
+`subscribe-modifiers` requires River's `river_xkb_bindings_v1` protocol v3
+(`modifiers_watch`). On older River builds the command returns an error while
+the rest of the WM continues to work.
 
 ## Configuration
 

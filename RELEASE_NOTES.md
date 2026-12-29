@@ -13,6 +13,7 @@
 - **Native app fullscreen & cleaner CSD titlebars**: Apps such as browser video players, `mpv`, and games can now enter and exit fullscreen on their own (staying on their owning monitor while background tabs and hidden workspaces are prevented from hijacking fullscreen). Client-side decorated apps are now told that only fullscreen is supported, so unsupported maximize, minimize, and window-menu buttons are hidden instead of acting as dead buttons.
 - **Resize floating windows**: Dragging a floating window with `Super+RMB` (or your configured leader + RMB) now resizes it from the nearest corner with a live `W × H` size pill, honoring the app's minimum and maximum size hints while keeping the opposite edges anchored. Floating apps with client-side decorations can also be moved by dragging their titlebar and resized by dragging their edges or corners.
 - **Launchers & popups follow the focused monitor**: Layer-shell overlays that do not pin a specific monitor (such as launchers and notification daemons) now default to whichever monitor currently has focus.
+- `notion-ctl subscribe-modifiers <name>` streams modifier press/release events as JSON lines (`state`, `type`, `key`) for individual modifiers or the configured `leader`/`secondary_leader`. Accepts comma-separated lists and requires River's `river_xkb_bindings_v1` v3.
 
 ## Bug Fixes
 
