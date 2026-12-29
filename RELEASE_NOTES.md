@@ -10,7 +10,8 @@
 
 ## New Features
 
-<!-- Here goes the main new features and examples or instructions on how to use them -->
+- `notion-ctl subscribe-modifiers <name>` streams modifier press/release events as JSON lines (`state`, `type`, `key`) for individual modifiers or the configured `leader`/`secondary_leader`. Accepts comma-separated lists and requires River's `river_xkb_bindings_v1` v3.
+
 
 ## Bug Fixes
 
