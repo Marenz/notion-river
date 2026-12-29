@@ -53,6 +53,7 @@ complete -c notion-ctl -n '__fish_use_subcommand' -a list-workspaces -d 'List wo
 complete -c notion-ctl -n '__fish_use_subcommand' -a subscribe-workspaces -d 'Stream workspace updates'
 complete -c notion-ctl -n '__fish_use_subcommand' -a subscribe-workspace -d 'Stream updates for one workspace'
 complete -c notion-ctl -n '__fish_use_subcommand' -a subscribe-output -d 'Stream updates for one output'
+complete -c notion-ctl -n '__fish_use_subcommand' -a subscribe-modifiers -d 'Stream modifier press/release events'
 complete -c notion-ctl -n '__fish_use_subcommand' -a focus-window -d 'Focus window by id'
 complete -c notion-ctl -n '__fish_use_subcommand' -a focus-window-by-identifier -d 'Focus window by stable identifier'
 complete -c notion-ctl -n '__fish_use_subcommand' -a switch-workspace -d 'Switch to workspace'
@@ -69,6 +70,7 @@ complete -c notion-ctl -n '__fish_use_subcommand' -a get-log-level -d 'Print cur
 # Arguments
 complete -c notion-ctl -n '__notion_ctl_arg subscribe-workspace 1' -a '(__notion_ctl_workspaces)'
 complete -c notion-ctl -n '__notion_ctl_arg subscribe-output 1' -a '(__notion_ctl_outputs)'
+complete -c notion-ctl -n '__notion_ctl_arg subscribe-modifiers 1' -a 'super mod4 logo alt mod1 shift ctrl control mod3 mod5 leader secondary_leader' -d 'Modifier or comma-separated list'
 complete -c notion-ctl -n '__notion_ctl_arg focus-window 1' -a '(__notion_ctl_window_ids)'
 complete -c notion-ctl -n '__notion_ctl_arg focus-window-by-identifier 1' -a '(__notion_ctl_identifiers)'
 complete -c notion-ctl -n '__notion_ctl_arg switch-workspace 1' -a '(__notion_ctl_workspaces)'
