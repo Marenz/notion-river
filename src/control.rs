@@ -3,8 +3,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::bindings::{parse_modifier_subscription, Leaders};
+use crate::bindings::Leaders;
 use crate::ipc::Subscriber;
+use crate::modifiers::parse_modifier_subscription;
 
 use serde::Serialize;
 
@@ -949,14 +950,17 @@ mod tests {
         assert_eq!(
             pairs,
             vec![
-                (crate::bindings::modifiers::CTRL, crate::bindings::ModifierRole::None),
+                (
+                    crate::bindings::modifiers::CTRL,
+                    crate::modifiers::ModifierRole::None,
+                ),
                 (
                     crate::bindings::modifiers::MOD1,
-                    crate::bindings::ModifierRole::SecondaryLeader
+                    crate::modifiers::ModifierRole::SecondaryLeader,
                 ),
                 (
                     crate::bindings::modifiers::MOD4,
-                    crate::bindings::ModifierRole::Leader
+                    crate::modifiers::ModifierRole::Leader,
                 ),
             ]
         );

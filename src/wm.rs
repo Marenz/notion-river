@@ -10,6 +10,7 @@ use crate::bindings::{get_profile_bindings, parse_all_bindings, Binding, Leaders
 use crate::config::Config;
 use crate::decorations::{DecorationManager, EmptyFrameManager};
 use crate::layout::{FloatRect, FrameId, Rect, WindowRef};
+use crate::modifiers::ModifierState;
 use crate::workspace::{OutputId, WorkspaceId, WorkspaceManager};
 
 use crate::protocol::{
@@ -320,6 +321,8 @@ pub struct Seat {
     pub xkb_bindings: HashMap<ObjectId, XkbBindingEntry>,
     pub xkb_seat: Option<RiverXkbBindingsSeatV1>,
     pub last_modifier_watch: u32,
+    /// Authoritative modifier state for this seat.
+    pub modifier_state: ModifierState,
     pub pointer_bindings: HashMap<ObjectId, PointerBindingEntry>,
     pub pending_action: Action,
     pub op: SeatOp,
@@ -509,38 +512,32 @@ impl WindowManager {
     }
 
     /// Update the watched modifier mask on all seats during a manage cycle.
-    fn sync_modifier_watch(
-        &mut self,
-        river_xkb: &RiverXkbBindingsV1,
-        qh: &QueueHandle<AppData>,
-    ) {
+    ///
+    /// Internal WM features always watch the configured leader masks. IPC
+    /// modifier subscribers extend the watch with their requested modifiers.
+    fn sync_modifier_watch(&mut self, river_xkb: &RiverXkbBindingsV1, qh: &QueueHandle<AppData>) {
         if !self.modifiers_supported {
             return;
         }
-        let desired = self
-            .ipc
-            .as_ref()
-            .map(|ipc| {
-                ipc.subscribers
-                    .lock()
-                    .expect("ipc subscribers poisoned")
-                    .iter()
-                    .filter_map(|sub| match &sub.kind {
-                        crate::ipc::SubscriptionKind::Modifiers(triggers) => {
-                            Some(triggers.iter().fold(0u32, |mask, t| mask | t.mask))
-                        }
-                        _ => None,
-                    })
-                    .fold(0u32, |a, b| a | b)
-            })
-            .unwrap_or(0);
+        let mut desired = self.leaders.leader_mask() | self.leaders.secondary_leader_mask();
+        if let Some(ipc) = self.ipc.as_ref() {
+            let subscriber_mask = ipc
+                .subscribers
+                .lock()
+                .expect("ipc subscribers poisoned")
+                .iter()
+                .filter_map(|sub| match &sub.kind {
+                    crate::ipc::SubscriptionKind::Modifiers(triggers) => {
+                        Some(triggers.iter().fold(0u32, |mask, t| mask | t.mask))
+                    }
+                    _ => None,
+                })
+                .fold(0u32, |a, b| a | b);
+            desired |= subscriber_mask;
+        }
         for seat in self.seats.values_mut() {
             if seat.xkb_seat.is_none() {
-                seat.xkb_seat = Some(river_xkb.get_seat(
-                    &seat.proxy,
-                    qh,
-                    seat.proxy.id(),
-                ));
+                seat.xkb_seat = Some(river_xkb.get_seat(&seat.proxy, qh, seat.proxy.id()));
             }
             if seat.last_modifier_watch != desired {
                 if let Some(xkb_seat) = seat.xkb_seat.as_ref() {
@@ -551,14 +548,40 @@ impl WindowManager {
         }
     }
 
-    /// Deliver modifier transitions from a seat to modifier subscribers.
-    pub fn handle_modifiers_update(&mut self, old: u32, new: u32) {
+    /// Record a modifier update for the originating seat and deliver it to IPC.
+    pub fn handle_modifiers_update(&mut self, seat_id: &ObjectId, old: u32, new: u32) {
+        let Some(seat) = self.seats.get_mut(seat_id) else {
+            return;
+        };
+        seat.modifier_state.update(new);
         if old == new {
             return;
         }
         if let Some(ipc) = self.ipc.as_ref() {
             ipc.notify_modifiers(old, new);
         }
+    }
+
+    /// Current modifier state for one seat.
+    #[allow(dead_code)] // For future internal modifier-driven features.
+    pub fn modifier_state(&self, seat_id: &ObjectId) -> Option<ModifierState> {
+        self.seats.get(seat_id).map(|seat| seat.modifier_state)
+    }
+
+    /// Whether the configured leader is active on any seat.
+    #[allow(dead_code)] // For future internal modifier-driven features.
+    pub fn leader_active(&self) -> bool {
+        self.seats
+            .values()
+            .any(|seat| seat.modifier_state.leader_active(&self.leaders))
+    }
+
+    /// Whether the configured secondary leader is active on any seat.
+    #[allow(dead_code)] // For future internal modifier-driven features.
+    pub fn secondary_leader_active(&self) -> bool {
+        self.seats
+            .values()
+            .any(|seat| seat.modifier_state.secondary_leader_active(&self.leaders))
     }
 
     /// Whether any seat currently has keyboard focus on a layer-shell surface.
@@ -2480,6 +2503,7 @@ impl Seat {
             xkb_bindings: HashMap::new(),
             xkb_seat: None,
             last_modifier_watch: 0,
+            modifier_state: ModifierState::default(),
             pointer_bindings: HashMap::new(),
             pending_action: Action::None,
             op: SeatOp::None,
@@ -2752,7 +2776,7 @@ mod tests {
         wm
     }
 
-    fn insert_inert_seat(wm: &mut WindowManager, op: SeatOp, op_release: bool) {
+    fn insert_inert_seat(wm: &mut WindowManager, op: SeatOp, op_release: bool) -> ObjectId {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let conn = wayland_client::Connection::from_socket(socket).unwrap();
         let backend = conn.backend().downgrade();
@@ -2761,7 +2785,8 @@ mod tests {
         let mut seat = Seat::new(proxy);
         seat.op = op;
         seat.op_release = op_release;
-        wm.seats.insert(id, seat);
+        wm.seats.insert(id.clone(), seat);
+        id
     }
 
     #[test]
@@ -3784,5 +3809,31 @@ mod tests {
             matches!(wm.seats[&id2].op, SeatOp::None),
             "second seat must not start a concurrent ResizeFloating on the same window"
         );
+    }
+
+    #[test]
+    fn modifier_state_is_tracked_without_ipc_subscribers() {
+        let mut wm = WindowManager::new(Config::default());
+        let seat_id = insert_inert_seat(&mut wm, SeatOp::None, false);
+        assert!(wm.ipc.is_none());
+        assert!(!wm.leader_active());
+        assert!(!wm.secondary_leader_active());
+
+        wm.handle_modifiers_update(&seat_id, 0, crate::bindings::modifiers::MOD4);
+        assert_eq!(wm.modifier_state(&seat_id).unwrap().mask, crate::bindings::modifiers::MOD4);
+        assert!(wm.leader_active());
+        assert!(!wm.secondary_leader_active());
+
+        wm.handle_modifiers_update(
+            &seat_id,
+            crate::bindings::modifiers::MOD4,
+            crate::bindings::modifiers::MOD1,
+        );
+        assert!(!wm.leader_active());
+        assert!(wm.secondary_leader_active());
+
+        wm.handle_modifiers_update(&seat_id, crate::bindings::modifiers::MOD1, 0);
+        assert!(!wm.leader_active());
+        assert!(!wm.secondary_leader_active());
     }
 }

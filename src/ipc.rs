@@ -8,10 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
-
-use crate::bindings::{modifier_mask_name, ModifierTrigger};
 use crate::config::AppearanceConfig;
+use crate::modifiers::{modifier_transitions, ModifierTrigger};
 use crate::workspace::WorkspaceManager;
 
 fn ipc_path() -> PathBuf {
@@ -47,39 +45,6 @@ pub enum SubscriptionKind {
     Output(String),
     /// Modifier press/release events matching the requested triggers.
     Modifiers(Vec<ModifierTrigger>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ModifierEvent {
-    pub state: &'static str,
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    pub key: String,
-}
-
-/// Compute the modifier events for one seat update.
-pub fn modifier_transitions(
-    old: u32,
-    new: u32,
-    triggers: &[ModifierTrigger],
-) -> Vec<ModifierEvent> {
-    let mut events = Vec::new();
-    for trigger in triggers {
-        if trigger.mask == 0 {
-            continue;
-        }
-        let was_active = old & trigger.mask == trigger.mask;
-        let is_active = new & trigger.mask == trigger.mask;
-        if was_active == is_active {
-            continue;
-        }
-        events.push(ModifierEvent {
-            state: if is_active { "pressed" } else { "released" },
-            kind: trigger.role.as_str(),
-            key: modifier_mask_name(trigger.mask),
-        });
-    }
-    events
 }
 
 /// A connected subscriber.
@@ -451,85 +416,12 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bindings::{modifiers, ModifierRole};
+    use crate::bindings::modifiers;
+    use crate::modifiers::ModifierRole;
     use std::io::{BufRead, BufReader, Read};
 
     fn trigger(mask: u32, role: ModifierRole) -> ModifierTrigger {
         ModifierTrigger { mask, role }
-    }
-
-    #[test]
-    fn modifier_events_report_press_and_release() {
-        let triggers = [trigger(modifiers::MOD4, ModifierRole::Leader)];
-        assert_eq!(
-            modifier_transitions(0, modifiers::MOD4, &triggers),
-            vec![ModifierEvent {
-                state: "pressed",
-                kind: "leader",
-                key: "super".to_string(),
-            }]
-        );
-        assert_eq!(
-            modifier_transitions(modifiers::MOD4, 0, &triggers),
-            vec![ModifierEvent {
-                state: "released",
-                kind: "leader",
-                key: "super".to_string(),
-            }]
-        );
-    }
-
-    #[test]
-    fn combined_leader_reports_only_when_all_keys_are_pressed() {
-        let leader = trigger(modifiers::CTRL | modifiers::MOD1, ModifierRole::Leader);
-        let ctrl = trigger(modifiers::CTRL, ModifierRole::None);
-
-        assert_eq!(
-            modifier_transitions(0, modifiers::CTRL, &[leader]),
-            vec![]
-        );
-        assert_eq!(
-            modifier_transitions(0, modifiers::CTRL, &[leader, ctrl]),
-            vec![ModifierEvent {
-                state: "pressed",
-                kind: "none",
-                key: "ctrl".to_string(),
-            }]
-        );
-        assert_eq!(
-            modifier_transitions(modifiers::CTRL, modifiers::CTRL | modifiers::MOD1, &[leader]),
-            vec![ModifierEvent {
-                state: "pressed",
-                kind: "leader",
-                key: "ctrl+alt".to_string(),
-            }]
-        );
-        assert_eq!(
-            modifier_transitions(modifiers::CTRL | modifiers::MOD1, modifiers::MOD1, &[leader]),
-            vec![ModifierEvent {
-                state: "released",
-                kind: "leader",
-                key: "ctrl+alt".to_string(),
-            }]
-        );
-    }
-
-    #[test]
-    fn modifier_event_json_has_expected_fields() {
-        let event = ModifierEvent {
-            state: "pressed",
-            kind: "secondary_leader",
-            key: "alt".to_string(),
-        };
-        let value: serde_json::Value = serde_json::to_value(event).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "state": "pressed",
-                "type": "secondary_leader",
-                "key": "alt",
-            })
-        );
     }
 
     #[test]

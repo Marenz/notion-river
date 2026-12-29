@@ -15,6 +15,7 @@ mod dispatch;
 mod focus;
 mod ipc;
 mod layout;
+mod modifiers;
 mod monitor_memory;
 mod monitors;
 mod pointer_ops;

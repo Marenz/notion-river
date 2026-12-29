@@ -1337,7 +1337,7 @@ impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for AppData {
         state: &mut Self,
         _proxy: &RiverXkbBindingsSeatV1,
         event: <RiverXkbBindingsSeatV1 as Proxy>::Event,
-        _data: &ObjectId,
+        data: &ObjectId,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
@@ -1348,7 +1348,9 @@ impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for AppData {
                     wayland_client::WEnum::Value(v) => v.bits(),
                     wayland_client::WEnum::Unknown(raw) => raw,
                 };
-                state.wm.handle_modifiers_update(bits(old), bits(new));
+                state
+                    .wm
+                    .handle_modifiers_update(data, bits(old), bits(new));
             }
             _ => {}
         }
