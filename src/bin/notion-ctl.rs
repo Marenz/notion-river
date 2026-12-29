@@ -12,7 +12,7 @@ fn socket_path() -> PathBuf {
 
 fn usage() {
     eprintln!(
-        "usage:\n  notion-ctl list-windows\n  notion-ctl list-workspaces\n  notion-ctl subscribe-workspaces\n  notion-ctl subscribe-workspace <name>\n  notion-ctl subscribe-output <output-name>\n  notion-ctl focus-window <id>\n  notion-ctl focus-window-by-identifier <identifier>\n  notion-ctl switch-workspace <name>\n  notion-ctl move-workspace [workspace] <output>\n  notion-ctl bind <app_id> <workspace> <frame_index> [WxH]\n  notion-ctl unbind <app_id>\n  notion-ctl set-fixed-dimensions <app_id> <WxH|clear>\n  notion-ctl save-monitors\n  notion-ctl forget-monitors\n  notion-ctl toggle-floating-split\n  notion-ctl set-log-level <error|warn|info|debug|trace>\n  notion-ctl get-log-level"
+        "usage:\n  notion-ctl list-windows\n  notion-ctl list-workspaces\n  notion-ctl subscribe-workspaces\n  notion-ctl subscribe-workspace <name>\n  notion-ctl subscribe-output <output-name>\n  notion-ctl subscribe-modifiers <modifiers>\n  notion-ctl focus-window <id>\n  notion-ctl focus-window-by-identifier <identifier>\n  notion-ctl switch-workspace <name>\n  notion-ctl move-workspace [workspace] <output>\n  notion-ctl bind <app_id> <workspace> <frame_index> [WxH]\n  notion-ctl unbind <app_id>\n  notion-ctl set-fixed-dimensions <app_id> <WxH|clear>\n  notion-ctl save-monitors\n  notion-ctl forget-monitors\n  notion-ctl toggle-floating-split\n  notion-ctl set-log-level <error|warn|info|debug|trace>\n  notion-ctl get-log-level"
     );
 }
 
@@ -39,7 +39,8 @@ fn main() {
 
     let is_subscribe = args[0] == "subscribe-workspaces"
         || args[0] == "subscribe-workspace"
-        || args[0] == "subscribe-output";
+        || args[0] == "subscribe-output"
+        || args[0] == "subscribe-modifiers";
 
     let cmd = match args[0].as_str() {
         "list-windows" | "list-workspaces" | "subscribe-workspaces" | "save-monitors"
@@ -63,6 +64,13 @@ fn main() {
                 std::process::exit(2);
             }
             format!("subscribe-output {}", args[1..].join(" "))
+        }
+        "subscribe-modifiers" => {
+            if args.len() != 2 {
+                usage();
+                std::process::exit(2);
+            }
+            format!("subscribe-modifiers {}", args[1])
         }
         "focus-window" => {
             if args.len() != 2 {

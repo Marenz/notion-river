@@ -21,6 +21,7 @@ use crate::protocol::{
     river_window_manager_v1::RiverWindowManagerV1,
     river_window_v1::{Capabilities, Edges, RiverWindowV1},
     river_xkb_binding_v1::RiverXkbBindingV1,
+    river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1,
     river_xkb_bindings_v1::RiverXkbBindingsV1,
 };
 
@@ -30,6 +31,8 @@ pub struct AppData {
     pub river_wm: Option<RiverWindowManagerV1>,
     pub wm_unavailable: bool,
     pub river_xkb: Option<RiverXkbBindingsV1>,
+    /// Negotiated river_xkb_bindings_v1 protocol version.
+    pub river_xkb_version: Option<u32>,
     pub river_layer_shell: Option<crate::protocol::river_layer_shell_v1::RiverLayerShellV1>,
     pub wl_compositor: Option<WlCompositor>,
     pub wl_shm: Option<WlShm>,
@@ -81,6 +84,7 @@ impl Default for AppData {
             river_wm: None,
             wm_unavailable: false,
             river_xkb: None,
+            river_xkb_version: None,
             river_layer_shell: None,
             wl_compositor: None,
             wl_shm: None,
@@ -133,6 +137,10 @@ pub struct WindowManager {
     /// Modifier mask for the move (LMB) / resize (RMB) pointer bindings:
     /// the configured leader. Fixed at startup, like the key bindings.
     pub pointer_modifiers: u32,
+    /// Configured leader/secondary-leader definitions, fixed at startup.
+    pub leaders: Leaders,
+    /// Whether River's xkb bindings protocol supports modifiers_watch (v3).
+    modifiers_supported: bool,
     /// Decoration manager for tab bars.
     pub decorations: DecorationManager,
     /// Empty frame indicator manager.
@@ -310,6 +318,8 @@ pub struct Seat {
     /// Current layer-shell keyboard focus state for this seat.
     pub layer_shell_focus: LayerShellFocus,
     pub xkb_bindings: HashMap<ObjectId, XkbBindingEntry>,
+    pub xkb_seat: Option<RiverXkbBindingsSeatV1>,
+    pub last_modifier_watch: u32,
     pub pointer_bindings: HashMap<ObjectId, PointerBindingEntry>,
     pub pending_action: Action,
     pub op: SeatOp,
@@ -456,6 +466,8 @@ impl WindowManager {
             normal_bindings,
             resize_bindings,
             pointer_modifiers: leaders.leader_mask(),
+            leaders,
+            modifiers_supported: false,
             decorations: DecorationManager::new(),
             empty_frames: EmptyFrameManager::new(),
             saved_state,
@@ -483,12 +495,70 @@ impl WindowManager {
         }
     }
 
-    pub fn start_services(&mut self) -> std::io::Result<()> {
+    pub fn start_services(&mut self, modifiers_supported: bool) -> std::io::Result<()> {
+        self.modifiers_supported = modifiers_supported;
         let ipc = crate::ipc::IpcState::new();
-        let control = crate::control::ControlState::new(std::sync::Arc::clone(&ipc.subscribers))?;
+        let control = crate::control::ControlState::new(
+            std::sync::Arc::clone(&ipc.subscribers),
+            self.leaders.clone(),
+            modifiers_supported,
+        )?;
         self.ipc = Some(ipc);
         self.control = Some(control);
         Ok(())
+    }
+
+    /// Update the watched modifier mask on all seats during a manage cycle.
+    fn sync_modifier_watch(
+        &mut self,
+        river_xkb: &RiverXkbBindingsV1,
+        qh: &QueueHandle<AppData>,
+    ) {
+        if !self.modifiers_supported {
+            return;
+        }
+        let desired = self
+            .ipc
+            .as_ref()
+            .map(|ipc| {
+                ipc.subscribers
+                    .lock()
+                    .expect("ipc subscribers poisoned")
+                    .iter()
+                    .filter_map(|sub| match &sub.kind {
+                        crate::ipc::SubscriptionKind::Modifiers(triggers) => {
+                            Some(triggers.iter().fold(0u32, |mask, t| mask | t.mask))
+                        }
+                        _ => None,
+                    })
+                    .fold(0u32, |a, b| a | b)
+            })
+            .unwrap_or(0);
+        for seat in self.seats.values_mut() {
+            if seat.xkb_seat.is_none() {
+                seat.xkb_seat = Some(river_xkb.get_seat(
+                    &seat.proxy,
+                    qh,
+                    seat.proxy.id(),
+                ));
+            }
+            if seat.last_modifier_watch != desired {
+                if let Some(xkb_seat) = seat.xkb_seat.as_ref() {
+                    xkb_seat.modifiers_watch(Modifiers::from_bits_truncate(desired));
+                }
+                seat.last_modifier_watch = desired;
+            }
+        }
+    }
+
+    /// Deliver modifier transitions from a seat to modifier subscribers.
+    pub fn handle_modifiers_update(&mut self, old: u32, new: u32) {
+        if old == new {
+            return;
+        }
+        if let Some(ipc) = self.ipc.as_ref() {
+            ipc.notify_modifiers(old, new);
+        }
     }
 
     /// Whether any seat currently has keyboard focus on a layer-shell surface.
@@ -531,6 +601,7 @@ impl WindowManager {
         self.sync_window_titles();
         self.init_new_windows();
         self.init_new_seats(river_xkb, qh);
+        self.sync_modifier_watch(river_xkb, qh);
         let t_init = manage_t0.elapsed();
 
         // Check if any keyboard action is pending (before handle_pending_actions consumes it)
@@ -1376,6 +1447,9 @@ impl WindowManager {
             if seat.removed {
                 for entry in seat.xkb_bindings.values() {
                     entry.proxy.destroy();
+                }
+                if let Some(xkb_seat) = seat.xkb_seat.take() {
+                    xkb_seat.destroy();
                 }
                 for entry in seat.pointer_bindings.values() {
                     entry.proxy.destroy();
@@ -2404,6 +2478,8 @@ impl Seat {
             shell_interacted: false,
             layer_shell_focus: LayerShellFocus::None,
             xkb_bindings: HashMap::new(),
+            xkb_seat: None,
+            last_modifier_watch: 0,
             pointer_bindings: HashMap::new(),
             pending_action: Action::None,
             op: SeatOp::None,
