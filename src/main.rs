@@ -152,7 +152,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     log_target.activate_file()?;
-    app_data.wm.start_services()?;
+    let modifiers_supported = app_data.river_xkb_version.is_some_and(|version| version >= 3);
+    app_data.wm.start_services(modifiers_supported)?;
     if let Some(wm_proxy) = app_data.river_wm.as_ref() {
         wm_proxy.manage_dirty();
     }

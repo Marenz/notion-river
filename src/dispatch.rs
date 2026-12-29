@@ -15,9 +15,12 @@ use wayland_client::{
 use crate::protocol::{
     river_decoration_v1::RiverDecorationV1, river_node_v1::RiverNodeV1,
     river_output_v1::RiverOutputV1, river_pointer_binding_v1::RiverPointerBindingV1,
-    river_seat_v1::RiverSeatV1, river_shell_surface_v1::RiverShellSurfaceV1,
+    river_seat_v1::{Modifiers, RiverSeatV1},
+    river_shell_surface_v1::RiverShellSurfaceV1,
     river_window_manager_v1::RiverWindowManagerV1, river_window_v1::RiverWindowV1,
-    river_xkb_binding_v1::RiverXkbBindingV1, river_xkb_bindings_v1::RiverXkbBindingsV1,
+    river_xkb_binding_v1::RiverXkbBindingV1,
+    river_xkb_bindings_seat_v1::RiverXkbBindingsSeatV1,
+    river_xkb_bindings_v1::RiverXkbBindingsV1,
     zwlr_output_configuration_v1::ZwlrOutputConfigurationV1,
     zwlr_output_configuration_head_v1::ZwlrOutputConfigurationHeadV1,
     zwlr_output_head_v1::ZwlrOutputHeadV1, zwlr_output_manager_v1::ZwlrOutputManagerV1,
@@ -367,13 +370,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppData {
                         log::error!("river_xkb_bindings_v1 v{version}, need >= v{XKB_MIN_VERSION}");
                         std::process::exit(1);
                     }
+                    let bound_version = version.min(XKB_VERSION);
                     let xkb = registry.bind::<RiverXkbBindingsV1, _, _>(
                         name,
-                        version.min(XKB_VERSION),
+                        bound_version,
                         qh,
                         (),
                     );
                     state.river_xkb = Some(xkb);
+                    state.river_xkb_version = Some(bound_version);
                 }
                 "river_layer_shell_v1" => {
                     use crate::protocol::river_layer_shell_v1::RiverLayerShellV1;
@@ -1048,6 +1053,29 @@ impl Dispatch<RiverXkbBindingV1, ObjectId> for AppData {
             }
             Event::Released => {}
             Event::StopRepeat => {}
+        }
+    }
+}
+
+impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for AppData {
+    fn event(
+        state: &mut Self,
+        _proxy: &RiverXkbBindingsSeatV1,
+        event: <RiverXkbBindingsSeatV1 as Proxy>::Event,
+        _data: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use crate::protocol::river_xkb_bindings_seat_v1::Event;
+        match event {
+            Event::ModifiersUpdate { old, new } => {
+                let bits = |mods: wayland_client::WEnum<Modifiers>| match mods {
+                    wayland_client::WEnum::Value(v) => v.bits(),
+                    wayland_client::WEnum::Unknown(raw) => raw,
+                };
+                state.wm.handle_modifiers_update(bits(old), bits(new));
+            }
+            _ => {}
         }
     }
 }

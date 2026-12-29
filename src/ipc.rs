@@ -8,6 +8,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
+
+use crate::bindings::{modifier_mask_name, ModifierTrigger};
 use crate::config::AppearanceConfig;
 use crate::workspace::WorkspaceManager;
 
@@ -42,6 +45,41 @@ pub enum SubscriptionKind {
     SingleWorkspace(String),
     /// All workspaces on a specific output as Pango-markup widget.
     Output(String),
+    /// Modifier press/release events matching the requested triggers.
+    Modifiers(Vec<ModifierTrigger>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModifierEvent {
+    pub state: &'static str,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub key: String,
+}
+
+/// Compute the modifier events for one seat update.
+pub fn modifier_transitions(
+    old: u32,
+    new: u32,
+    triggers: &[ModifierTrigger],
+) -> Vec<ModifierEvent> {
+    let mut events = Vec::new();
+    for trigger in triggers {
+        if trigger.mask == 0 {
+            continue;
+        }
+        let was_active = old & trigger.mask == trigger.mask;
+        let is_active = new & trigger.mask == trigger.mask;
+        if was_active == is_active {
+            continue;
+        }
+        events.push(ModifierEvent {
+            state: if is_active { "pressed" } else { "released" },
+            kind: trigger.role.as_str(),
+            key: modifier_mask_name(trigger.mask),
+        });
+    }
+    events
 }
 
 /// A connected subscriber.
@@ -132,6 +170,7 @@ impl IpcState {
                 SubscriptionKind::Output(output) => {
                     output_workspaces_json(workspaces, output, appearance)
                 }
+                SubscriptionKind::Modifiers(_) => return true,
             };
             // Only send if this subscriber's output actually changed.
             if json == sub.last_json {
@@ -146,6 +185,26 @@ impl IpcState {
                     false
                 }
             }
+        });
+    }
+
+    /// Send modifier transitions to matching modifier subscribers.
+    pub fn notify_modifiers(&self, old: u32, new: u32) {
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain_mut(|sub| {
+            let SubscriptionKind::Modifiers(triggers) = &sub.kind else {
+                return true;
+            };
+            for event in modifier_transitions(old, new, triggers) {
+                let Ok(json) = serde_json::to_string(&event) else {
+                    continue;
+                };
+                if let Err(e) = sub.stream.write_all(format!("{json}\n").as_bytes()) {
+                    log::debug!("Dropping modifier IPC subscriber after write error: {e}");
+                    return false;
+                }
+            }
+            true
         });
     }
 }
@@ -387,4 +446,137 @@ pub fn workspace_json(workspaces: &WorkspaceManager, appearance: &AppearanceConf
         "class": "workspaces",
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::{modifiers, ModifierRole};
+    use std::io::{BufRead, BufReader, Read};
+
+    fn trigger(mask: u32, role: ModifierRole) -> ModifierTrigger {
+        ModifierTrigger { mask, role }
+    }
+
+    #[test]
+    fn modifier_events_report_press_and_release() {
+        let triggers = [trigger(modifiers::MOD4, ModifierRole::Leader)];
+        assert_eq!(
+            modifier_transitions(0, modifiers::MOD4, &triggers),
+            vec![ModifierEvent {
+                state: "pressed",
+                kind: "leader",
+                key: "super".to_string(),
+            }]
+        );
+        assert_eq!(
+            modifier_transitions(modifiers::MOD4, 0, &triggers),
+            vec![ModifierEvent {
+                state: "released",
+                kind: "leader",
+                key: "super".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn combined_leader_reports_only_when_all_keys_are_pressed() {
+        let leader = trigger(modifiers::CTRL | modifiers::MOD1, ModifierRole::Leader);
+        let ctrl = trigger(modifiers::CTRL, ModifierRole::None);
+
+        assert_eq!(
+            modifier_transitions(0, modifiers::CTRL, &[leader]),
+            vec![]
+        );
+        assert_eq!(
+            modifier_transitions(0, modifiers::CTRL, &[leader, ctrl]),
+            vec![ModifierEvent {
+                state: "pressed",
+                kind: "none",
+                key: "ctrl".to_string(),
+            }]
+        );
+        assert_eq!(
+            modifier_transitions(modifiers::CTRL, modifiers::CTRL | modifiers::MOD1, &[leader]),
+            vec![ModifierEvent {
+                state: "pressed",
+                kind: "leader",
+                key: "ctrl+alt".to_string(),
+            }]
+        );
+        assert_eq!(
+            modifier_transitions(modifiers::CTRL | modifiers::MOD1, modifiers::MOD1, &[leader]),
+            vec![ModifierEvent {
+                state: "released",
+                kind: "leader",
+                key: "ctrl+alt".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn modifier_event_json_has_expected_fields() {
+        let event = ModifierEvent {
+            state: "pressed",
+            kind: "secondary_leader",
+            key: "alt".to_string(),
+        };
+        let value: serde_json::Value = serde_json::to_value(event).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "state": "pressed",
+                "type": "secondary_leader",
+                "key": "alt",
+            })
+        );
+    }
+
+    #[test]
+    fn notify_modifiers_filters_subscribers_and_drops_broken_ones() {
+        let (mut client1, server1) = UnixStream::pair().unwrap();
+        let (mut client2, server2) = UnixStream::pair().unwrap();
+        server1.set_nonblocking(true).unwrap();
+        server2.set_nonblocking(true).unwrap();
+        client2.set_nonblocking(true).unwrap();
+        let ipc = IpcState {
+            path: PathBuf::from("/tmp/unused"),
+            last_json: String::new(),
+            last_state_key: String::new(),
+            subscribers: Arc::new(Mutex::new(vec![
+                Subscriber {
+                    stream: server1,
+                    kind: SubscriptionKind::Modifiers(vec![trigger(
+                        modifiers::MOD4,
+                        ModifierRole::Leader,
+                    )]),
+                    last_json: String::new(),
+                },
+                Subscriber {
+                    stream: server2,
+                    kind: SubscriptionKind::Modifiers(vec![trigger(
+                        modifiers::CTRL,
+                        ModifierRole::None,
+                    )]),
+                    last_json: String::new(),
+                },
+            ])),
+        };
+
+        ipc.notify_modifiers(0, modifiers::MOD4);
+        let mut reader1 = BufReader::new(&mut client1);
+        let mut line = String::new();
+        reader1.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["state"], "pressed");
+        assert_eq!(value["type"], "leader");
+        assert_eq!(value["key"], "super");
+
+        let mut buf = [0u8; 1];
+        assert_eq!(client2.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+
+        drop(client1);
+        ipc.notify_modifiers(modifiers::MOD4, 0);
+        assert_eq!(ipc.subscribers.lock().unwrap().len(), 1);
+    }
 }
