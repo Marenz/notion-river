@@ -379,6 +379,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppData {
                     use crate::protocol::river_layer_shell_v1::RiverLayerShellV1;
                     let ls = registry.bind::<RiverLayerShellV1, _, _>(name, version.min(1), qh, ());
                     log::info!("Bound river_layer_shell_v1");
+                    // Register any outputs/seats that already arrived before the global.
+                    for (&oid, out_proxy) in &state.river_outputs {
+                        state
+                            .river_layer_shell_outputs
+                            .entry(oid)
+                            .or_insert_with(|| ls.get_output(out_proxy, qh, oid));
+                    }
+                    for (seat_id, seat) in &state.wm.seats {
+                        state
+                            .river_layer_shell_seats
+                            .entry(seat_id.clone())
+                            .or_insert_with(|| ls.get_seat(&seat.proxy, qh, seat_id.clone()));
+                    }
                     state.river_layer_shell = Some(ls);
                 }
                 "wl_output" => {
@@ -483,15 +496,20 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                     // Suppress WindowInteraction for this manage cycle
                     // so it doesn't override the tab switch
                     state.wm.suppress_interaction = true;
+                    state.wm.reclaim_layer_shell_focus = true;
                 }
 
                 let river_xkb = state
                     .river_xkb
                     .as_ref()
                     .expect("river_xkb_bindings_v1 missing");
-                state
-                    .wm
-                    .handle_manage_start(proxy, river_xkb, &state.river_outputs, qh);
+                state.wm.handle_manage_start(
+                    proxy,
+                    river_xkb,
+                    &state.river_outputs,
+                    &state.river_layer_shell_outputs,
+                    qh,
+                );
                 if state.wm.save_monitors_pending {
                     state.wm.save_monitors_pending = false;
                     state.flush_save_monitors_request();
@@ -537,20 +555,23 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
                 state.river_outputs.insert(oid.0, id.clone());
                 let output = Output::new(oid);
                 state.wm.workspaces.add_output(output);
-                // Register layer-shell output for exclusive zone tracking
+                // Register layer-shell output for exclusive zone tracking and set_default
                 if let Some(ref ls) = state.river_layer_shell {
-                    let _ls_output = ls.get_output(&id, qh, oid.0);
+                    let ls_output = ls.get_output(&id, qh, oid.0);
+                    state.river_layer_shell_outputs.insert(oid.0, ls_output);
                     log::info!("Registered layer-shell output for {oid:?}");
                 }
             }
             Event::Seat { id } => {
-                log::info!("New seat: {:?}", id.id());
-                // Register layer-shell seat for focus events
+                let seat_id = id.id();
+                log::info!("New seat: {:?}", seat_id);
+                // Register layer-shell seat for per-seat focus events
                 if let Some(ref ls) = state.river_layer_shell {
-                    let _ls_seat = ls.get_seat(&id, qh, ());
+                    let ls_seat = ls.get_seat(&id, qh, seat_id.clone());
+                    state.river_layer_shell_seats.insert(seat_id.clone(), ls_seat);
                     log::info!("Registered layer-shell seat");
                 }
-                state.wm.seats.insert(id.id(), Seat::new(id));
+                state.wm.seats.insert(seat_id, Seat::new(id));
             }
         }
     }
@@ -622,6 +643,10 @@ mod dialog_tests {
                 identifier: None,
                 width: 800,
                 height: 600,
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
                 last_proposed_width: 800,
                 last_proposed_height: 600,
                 last_bounds_width: 0,
@@ -632,12 +657,18 @@ mod dialog_tests {
                 frame_id: Some(frame_id),
                 floating: false,
                 fullscreen: false,
+                fullscreen_output: None,
+                pending_fullscreen_request: None,
                 capture_sessions: 0,
                 prefers_ssd: false,
                 floating_kind: FloatingKind::Dialog,
                 float_x: 0,
                 float_y: 0,
                 pre_fullscreen_float: None,
+                float_target_size: None,
+                float_target_set_at: None,
+                float_last_committed_mismatch: None,
+                float_resize_anchor: None,
                 float_positioned: false,
                 pointer_move_requested: None,
                 pointer_resize_requested: None,
@@ -695,6 +726,206 @@ mod dialog_tests {
             assert!(state.wm.decorations.surface_to_window.is_empty());
         }
     }
+
+    #[test]
+    fn dimensions_event_pins_floating_resize_anchor_and_clears_after_release() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+        let proxy = RiverWindowV1::inert(backend.clone());
+        let seat_proxy = RiverSeatV1::inert(backend.clone());
+        let seat_id = seat_proxy.id();
+
+        let mut state = AppData::default();
+        state.wm.seats.insert(seat_id.clone(), Seat::new(seat_proxy));
+        state.wm.windows.push(ManagedWindow {
+            proxy: proxy.clone(),
+            node: RiverNodeV1::inert(backend.clone()),
+            id: 2,
+            app_id: "foot".into(),
+            title: "term".into(),
+            identifier: None,
+            width: 400,
+            height: 300,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            last_proposed_width: 500,
+            last_proposed_height: 360,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
+            new: false,
+            closed: false,
+            frame_id: None,
+            floating: true,
+            fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
+            capture_sessions: 0,
+            prefers_ssd: false,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 200,
+            float_y: 150,
+            pre_fullscreen_float: None,
+            float_target_size: Some((500, 360)),
+            float_target_set_at: Some(std::time::Instant::now()),
+            float_last_committed_mismatch: None,
+            float_resize_anchor: Some((Some(600), Some(450))),
+            float_positioned: true,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: Edges::None,
+        });
+
+        // While ResizeFloating is active on the seat, Dimensions aligns float_x/y
+        // to the pinned right/bottom edges and preserves float_target_size/anchor.
+        state.wm.seats.get_mut(&seat_id).unwrap().op = SeatOp::ResizeFloating {
+            window_id: 2,
+            edges: Edges::Left | Edges::Top,
+            start_x: 200,
+            start_y: 150,
+            start_width: 400,
+            start_height: 300,
+        };
+        <AppData as Dispatch<RiverWindowV1, ()>>::event(
+            &mut state,
+            &proxy,
+            Event::Dimensions {
+                width: 496,
+                height: 356,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let w = &state.wm.windows[0];
+        assert_eq!((w.float_x, w.float_y), (104, 94));
+        assert_eq!(w.float_target_size, Some((500, 360)));
+        assert_eq!(w.float_resize_anchor, Some((Some(600), Some(450))));
+
+        // Once the resize op has ended, the final Dimensions commit aligns one
+        // last time and then clears float_target_size and float_resize_anchor.
+        state.wm.seats.get_mut(&seat_id).unwrap().op = SeatOp::None;
+        <AppData as Dispatch<RiverWindowV1, ()>>::event(
+            &mut state,
+            &proxy,
+            Event::Dimensions {
+                width: 500,
+                height: 360,
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        let w = &state.wm.windows[0];
+        assert_eq!((w.float_x, w.float_y), (100, 90));
+        assert_eq!(w.float_target_size, None);
+        assert_eq!(w.float_resize_anchor, None);
+    }
+
+    #[test]
+    fn fullscreen_request_events_record_pending_state() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+        let proxy = RiverWindowV1::inert(backend.clone());
+
+        let mut state = AppData::default();
+        state.wm.windows.push(ManagedWindow::new(proxy.clone(), &qh));
+
+        let out_proxy = RiverOutputV1::inert(backend);
+        let expected_oid = OutputId(out_proxy.id().protocol_id() as u64);
+        <AppData as Dispatch<RiverWindowV1, ()>>::event(
+            &mut state,
+            &proxy,
+            Event::FullscreenRequested {
+                output: Some(out_proxy),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.wm.windows[0].pending_fullscreen_request,
+            Some(crate::wm::FullscreenRequest::Enter(Some(expected_oid)))
+        );
+        <AppData as Dispatch<RiverWindowV1, ()>>::event(
+            &mut state,
+            &proxy,
+            Event::ExitFullscreenRequested,
+            &(),
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.wm.windows[0].pending_fullscreen_request,
+            Some(crate::wm::FullscreenRequest::Exit)
+        );
+    }
+
+    #[test]
+    fn layer_shell_seat_focus_events_update_per_seat_state() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+        let seat_proxy = RiverSeatV1::inert(backend.clone());
+        let seat_id = seat_proxy.id();
+
+        let mut state = AppData::default();
+        state.wm.seats.insert(seat_id.clone(), Seat::new(seat_proxy));
+
+        let ls_seat =
+            crate::protocol::river_layer_shell_seat_v1::RiverLayerShellSeatV1::inert(backend);
+        use crate::protocol::river_layer_shell_seat_v1::Event as LsEvent;
+        <AppData as Dispatch<_, ObjectId>>::event(
+            &mut state,
+            &ls_seat,
+            LsEvent::FocusNonExclusive,
+            &seat_id,
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.wm.seats[&seat_id].layer_shell_focus,
+            crate::wm::LayerShellFocus::NonExclusive
+        );
+        assert!(state.wm.any_layer_shell_focus());
+        assert!(!state.wm.any_exclusive_layer_shell_focus());
+        <AppData as Dispatch<_, ObjectId>>::event(
+            &mut state,
+            &ls_seat,
+            LsEvent::FocusExclusive,
+            &seat_id,
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.wm.seats[&seat_id].layer_shell_focus,
+            crate::wm::LayerShellFocus::Exclusive
+        );
+        assert!(state.wm.any_exclusive_layer_shell_focus());
+        <AppData as Dispatch<_, ObjectId>>::event(
+            &mut state,
+            &ls_seat,
+            LsEvent::FocusNone,
+            &seat_id,
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.wm.seats[&seat_id].layer_shell_focus,
+            crate::wm::LayerShellFocus::None
+        );
+        assert!(!state.wm.any_layer_shell_focus());
+    }
 }
 
 impl Dispatch<RiverWindowV1, ()> for AppData {
@@ -707,10 +938,15 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
         _qh: &QueueHandle<Self>,
     ) {
         use crate::protocol::river_window_v1::Event;
-        let window = match state.wm.windows.iter_mut().find(|w| w.proxy == *proxy) {
-            Some(w) => w,
-            None => return,
+        let Some(win_idx) = state.wm.windows.iter().position(|w| w.proxy == *proxy) else {
+            return;
         };
+        let win_id = state.wm.windows[win_idx].id;
+        let is_actively_resizing_floating = state.wm.seats.values().any(|s| {
+            !s.op_release
+                && matches!(s.op, SeatOp::ResizeFloating { window_id, .. } if window_id == win_id)
+        });
+        let window = &mut state.wm.windows[win_idx];
         match event {
             Event::Closed => {
                 log::info!("Window closed: id={}", window.id);
@@ -720,6 +956,16 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 let was_unmapped = window.width == 0 && window.height == 0;
                 window.width = width;
                 window.height = height;
+                let request_manage_for_floating = if window.floating {
+                    window.apply_floating_dimensions(
+                        width,
+                        height,
+                        is_actively_resizing_floating,
+                        std::time::Instant::now(),
+                    )
+                } else {
+                    false
+                };
                 let trigger_post_map = was_unmapped
                     && width > 0
                     && height > 0
@@ -740,9 +986,11 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                         window.last_proposed_width,
                         window.last_proposed_height,
                     );
-                    if let Some(wm_proxy) = &state.river_wm {
-                        wm_proxy.manage_dirty();
-                    }
+                }
+                if (trigger_post_map || request_manage_for_floating)
+                    && let Some(wm_proxy) = &state.river_wm
+                {
+                    wm_proxy.manage_dirty();
                 }
             }
             Event::DimensionsHint {
@@ -751,6 +999,11 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
                 max_width,
                 max_height,
             } => {
+                window.min_width = min_width.max(0);
+                window.min_height = min_height.max(0);
+                window.max_width = max_width.max(0);
+                window.max_height = max_height.max(0);
+
                 // Auto-float small fixed-size windows (popups, notifications)
                 let is_fixed = max_width > 0
                     && max_height > 0
@@ -848,8 +1101,19 @@ impl Dispatch<RiverWindowV1, ()> for AppData {
             Event::ShowWindowMenuRequested { .. } => {}
             Event::MaximizeRequested => {}
             Event::UnmaximizeRequested => {}
-            Event::FullscreenRequested { .. } => {}
-            Event::ExitFullscreenRequested => {}
+            Event::FullscreenRequested { output } => {
+                let requested_oid = output.map(|o| OutputId(o.id().protocol_id() as u64));
+                log::info!(
+                    "Window {} requested fullscreen (output={requested_oid:?})",
+                    window.id
+                );
+                window.pending_fullscreen_request =
+                    Some(crate::wm::FullscreenRequest::Enter(requested_oid));
+            }
+            Event::ExitFullscreenRequested => {
+                log::info!("Window {} requested exit fullscreen", window.id);
+                window.pending_fullscreen_request = Some(crate::wm::FullscreenRequest::Exit);
+            }
             Event::MinimizeRequested => {}
             Event::UnreliablePid { .. } => {}
             Event::PresentationHint { .. } => {}
@@ -896,8 +1160,12 @@ impl Dispatch<RiverOutputV1, ()> for AppData {
                 if let Some(output) = state.wm.workspaces.output_mut(oid) {
                     output.removed = true;
                 }
-                // Destroy and drop the river_output proxy and its wl_output global
-                // mapping so they don't accumulate across hotplug cycles.
+                // Destroy and drop the river_output and river_layer_shell_output
+                // proxies and their wl_output global mapping so they don't
+                // accumulate across hotplug cycles.
+                if let Some(ls_output) = state.river_layer_shell_outputs.remove(&oid.0) {
+                    ls_output.destroy();
+                }
                 if let Some(output_proxy) = state.river_outputs.remove(&oid.0) {
                     output_proxy.destroy();
                 }
@@ -993,7 +1261,12 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
             None => return,
         };
         match event {
-            Event::Removed => seat.removed = true,
+            Event::Removed => {
+                seat.removed = true;
+                if let Some(ls_seat) = state.river_layer_shell_seats.remove(&proxy.id()) {
+                    ls_seat.destroy();
+                }
+            }
             Event::WlSeat { name } => {
                 log::info!("Seat wl_seat global name: {name}");
                 state.wl_seat_name = Some(name);
@@ -1007,7 +1280,9 @@ impl Dispatch<RiverSeatV1, ()> for AppData {
                 seat.hovered = None;
             }
             Event::WindowInteraction { window } => seat.interacted = Some(window),
-            Event::ShellSurfaceInteraction { .. } => {}
+            Event::ShellSurfaceInteraction { .. } => {
+                seat.shell_interacted = true;
+            }
             Event::OpDelta { dx, dy } => {
                 seat.op_dx = dx;
                 seat.op_dy = dy;
@@ -1248,8 +1523,34 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                                 v_boundary_path,
                             })
                         }
+                    } else if !win.fullscreen && win.width > 0 && win.height > 0 {
+                        let edges = crate::pointer_ops::floating_resize_edges_for_pointer(
+                            win.float_x,
+                            win.float_y,
+                            win.width,
+                            win.height,
+                            ptr_x,
+                            ptr_y,
+                        );
+                        log::info!(
+                            "Pointer resize start on floating window {} ({}x{} at ({},{}), edges={:?})",
+                            win.id, win.width, win.height, win.float_x, win.float_y, edges
+                        );
+                        let win_id = win.id;
+                        let start_x = win.float_x;
+                        let start_y = win.float_y;
+                        let start_width = win.width;
+                        let start_height = win.height;
+                        Some(SeatOp::ResizeFloating {
+                            window_id: win_id,
+                            edges,
+                            start_x,
+                            start_y,
+                            start_width,
+                            start_height,
+                        })
                     } else {
-                        None // No resize for floating windows (for now)
+                        None
                     }
                 } else if !is_move {
                     // Empty space resize
@@ -1343,38 +1644,15 @@ impl Dispatch<RiverPointerBindingV1, ObjectId> for AppData {
                 // requests (`inform_resize_start/end`, `op_start_pointer`) are
                 // protocol-valid here.
                 if let Some(op) = new_op {
-                    // End any stale interactive resize on this seat before
-                    // starting a new op so `resizing` never leaks.
-                    let stale_resizing: Vec<u64> = state
-                        .wm
-                        .seats
-                        .get_mut(data)
-                        .map(|s| std::mem::take(&mut s.resizing_windows))
-                        .unwrap_or_default();
-                    state.wm.end_resize_for_windows(&stale_resizing);
-
-                    let resizing_windows = state.wm.active_windows_for_resize_op(&op);
-                    for &wid in &resizing_windows {
-                        if let Some(win) = state
-                            .wm
-                            .windows
-                            .iter()
-                            .find(|w| w.id == wid && !w.closed)
-                        {
-                            win.proxy.inform_resize_start();
-                        }
+                    let focus_float = match op {
+                        SeatOp::ResizeFloating { window_id, .. } => Some(window_id),
+                        _ => None,
+                    };
+                    if state.wm.start_seat_op(data, op)
+                        && let Some(wid) = focus_float
+                    {
+                        state.wm.focused_floating = Some(wid);
                     }
-
-                    let seat = state.wm.seats.get_mut(data).unwrap();
-                    seat.proxy.op_start_pointer();
-                    seat.op_dx = 0;
-                    seat.op_dy = 0;
-                    seat.op_prev_dx = 0;
-                    seat.op_prev_dy = 0;
-                    seat.op_start_pointer_x = seat.pointer_x;
-                    seat.op_start_pointer_y = seat.pointer_y;
-                    seat.resizing_windows = resizing_windows;
-                    seat.op = op;
                 }
             }
             Event::Released => {}
@@ -1531,28 +1809,33 @@ impl Dispatch<crate::protocol::river_layer_shell_output_v1::RiverLayerShellOutpu
     }
 }
 
-impl Dispatch<crate::protocol::river_layer_shell_seat_v1::RiverLayerShellSeatV1, ()> for AppData {
+impl Dispatch<crate::protocol::river_layer_shell_seat_v1::RiverLayerShellSeatV1, ObjectId>
+    for AppData
+{
     fn event(
         state: &mut Self,
         _proxy: &crate::protocol::river_layer_shell_seat_v1::RiverLayerShellSeatV1,
         event: <crate::protocol::river_layer_shell_seat_v1::RiverLayerShellSeatV1 as Proxy>::Event,
-        _data: &(),
+        data: &ObjectId,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         use crate::protocol::river_layer_shell_seat_v1::Event;
+        let Some(seat) = state.wm.seats.get_mut(data) else {
+            return;
+        };
         match event {
             Event::FocusExclusive => {
-                log::info!("Layer-shell: exclusive focus");
-                state.wm.layer_shell_has_focus = true;
+                log::info!("Layer-shell: exclusive focus on seat {:?}", data);
+                seat.layer_shell_focus = crate::wm::LayerShellFocus::Exclusive;
             }
             Event::FocusNonExclusive => {
-                log::info!("Layer-shell: non-exclusive focus");
-                state.wm.layer_shell_has_focus = true;
+                log::info!("Layer-shell: non-exclusive focus on seat {:?}", data);
+                seat.layer_shell_focus = crate::wm::LayerShellFocus::NonExclusive;
             }
             Event::FocusNone => {
-                log::info!("Layer-shell: focus none");
-                state.wm.layer_shell_has_focus = false;
+                log::info!("Layer-shell: focus none on seat {:?}", data);
+                seat.layer_shell_focus = crate::wm::LayerShellFocus::None;
             }
         }
     }

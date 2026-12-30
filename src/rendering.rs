@@ -9,7 +9,27 @@ use crate::decorations::TAB_BAR_HEIGHT;
 use crate::layout::{FrameId, Rect};
 use crate::protocol::river_window_manager_v1::RiverWindowManagerV1;
 use crate::protocol::river_window_v1::Edges;
-use crate::wm::{AppData, WindowManager};
+use crate::wm::{AppData, LayerShellFocus, WindowManager};
+
+/// Whether the WM should emit `focus_window` / `clear_focus` on a seat during
+/// this manage cycle given its current `river_layer_shell_seat_v1` focus state.
+///
+/// - `LayerShellFocus::None`: always apply WM focus.
+/// - `LayerShellFocus::NonExclusive`: preserve the on-demand layer-shell
+///   surface's focus unless the user explicitly reclaimed focus (e.g. clicked a
+///   window/tab/empty frame, triggered a focus/window action, or a dialog popped up).
+/// - `LayerShellFocus::Exclusive`: River ignores WM focus requests until
+///   `focus_non_exclusive` / `focus_none`.
+pub(crate) fn should_apply_seat_focus(
+    layer_shell_focus: LayerShellFocus,
+    reclaim_layer_shell_focus: bool,
+) -> bool {
+    match layer_shell_focus {
+        LayerShellFocus::None => true,
+        LayerShellFocus::NonExclusive => reclaim_layer_shell_focus,
+        LayerShellFocus::Exclusive => false,
+    }
+}
 
 /// Border and resize-overlay accent color used in keyboard resize mode.
 pub(crate) const RESIZE_MODE_BORDER_HEX: &str = "#ff9e64";
@@ -111,27 +131,29 @@ impl WindowManager {
                         // initially mapped far from its proposed size (e.g. Qt6
                         // clamping to primaryScreen before wl_surface.enter).
                         if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
-                            let dims_changed =
-                                pw != win.last_proposed_width || ph != win.last_proposed_height;
                             let post_map_mismatch = win.needs_post_map_repropose
                                 && needs_post_map_repropose(win.width, win.height, pw, ph);
                             win.needs_post_map_repropose = false;
-                            if dims_changed || post_map_mismatch {
-                                win.proxy.propose_dimensions(pw, ph);
-                                win.last_proposed_width = pw;
-                                win.last_proposed_height = ph;
-                                // Leave bounds at 0 before first map so that a
-                                // post-map retry transitions bounds 0 -> (pw, ph),
-                                // guaranteeing River's needsConfigure() emits a
-                                // fresh xdg_toplevel.configure after wl_surface.enter.
-                                if !win.fullscreen
-                                    && win.width > 0
-                                    && win.height > 0
-                                    && (pw != win.last_bounds_width || ph != win.last_bounds_height)
-                                {
-                                    win.proxy.set_dimension_bounds(pw, ph);
-                                    win.last_bounds_width = pw;
-                                    win.last_bounds_height = ph;
+                            if !win.fullscreen {
+                                let dims_changed = pw != win.last_proposed_width
+                                    || ph != win.last_proposed_height;
+                                if dims_changed || post_map_mismatch {
+                                    win.proxy.propose_dimensions(pw, ph);
+                                    win.last_proposed_width = pw;
+                                    win.last_proposed_height = ph;
+                                    // Leave bounds at 0 before first map so that a
+                                    // post-map retry transitions bounds 0 -> (pw, ph),
+                                    // guaranteeing River's needsConfigure() emits a
+                                    // fresh xdg_toplevel.configure after wl_surface.enter.
+                                    if win.width > 0
+                                        && win.height > 0
+                                        && (pw != win.last_bounds_width
+                                            || ph != win.last_bounds_height)
+                                    {
+                                        win.proxy.set_dimension_bounds(pw, ph);
+                                        win.last_bounds_width = pw;
+                                        win.last_bounds_height = ph;
+                                    }
                                 }
                             }
                         }
@@ -171,6 +193,19 @@ impl WindowManager {
             .iter()
             .flat_map(|ws| ws.root.all_frame_ids())
             .collect();
+        let now = std::time::Instant::now();
+        let active_floating_resizes: HashSet<u64> = self
+            .seats
+            .values()
+            .filter_map(|s| {
+                (!s.op_release)
+                    .then_some(&s.op)
+                    .and_then(|op| match op {
+                        crate::wm::SeatOp::ResizeFloating { window_id, .. } => Some(*window_id),
+                        _ => None,
+                    })
+            })
+            .collect();
         for win in &mut self.windows {
             if win.floating {
                 let on_visible_workspace = win
@@ -180,14 +215,25 @@ impl WindowManager {
                     win.proxy.hide();
                     continue;
                 }
+                if !active_floating_resizes.contains(&win.id)
+                    && win.float_target_set_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) >= crate::wm::FLOAT_TARGET_SETTLE_WINDOW
+                    })
+                {
+                    win.clear_float_resize_state();
+                }
                 if win.last_bounds_width != 0 || win.last_bounds_height != 0 {
                     win.proxy.set_dimension_bounds(0, 0);
                     win.last_bounds_width = 0;
                     win.last_bounds_height = 0;
                 }
                 if win.width > 0 && win.height > 0 {
-                    // Recenter if the window hasn't been positioned with real dims yet
+                    // Recenter if the window hasn't been positioned with its
+                    // current non-fullscreen dims yet (wait until any pending
+                    // fullscreen-exit target size settles so we don't center
+                    // stale fullscreen dimensions).
                     if !win.float_positioned
+                        && win.float_target_size.is_none()
                         && let Some(area) = float_area
                     {
                         win.position_floating(area);
@@ -197,17 +243,23 @@ impl WindowManager {
                         }
                     }
                     // Don't override a fullscreen floating window's proposed
-                    // output dimensions back to its old small size.
-                    if !win.fullscreen
-                        && (win.width != win.last_proposed_width
-                            || win.height != win.last_proposed_height)
-                    {
-                        win.proxy.propose_dimensions(win.width, win.height);
-                        win.last_proposed_width = win.width;
-                        win.last_proposed_height = win.height;
+                    // output dimensions back to its old small size. When the WM
+                    // has an explicit target size (interactive resize or
+                    // restoring pre-fullscreen geometry), propose that instead
+                    // of the client's stale dimensions.
+                    if !win.fullscreen {
+                        let (target_w, target_h) =
+                            win.float_target_size.unwrap_or((win.width, win.height));
+                        if target_w != win.last_proposed_width
+                            || target_h != win.last_proposed_height
+                        {
+                            win.proxy.propose_dimensions(target_w, target_h);
+                            win.last_proposed_width = target_w;
+                            win.last_proposed_height = target_h;
+                        }
                     }
                     win.proxy.show();
-                } else {
+                } else if !win.fullscreen {
                     // Client hasn't committed dimensions yet — propose 0,0 to let
                     // the client pick, but don't show until we have real dimensions.
                     if win.last_proposed_width != 0 || win.last_proposed_height != 0 {
@@ -221,6 +273,7 @@ impl WindowManager {
         // Auto-focus the most recently positioned floating window + warp cursor to it
         if let Some(fid) = newly_positioned_float {
             self.focused_floating = Some(fid);
+            self.reclaim_layer_shell_focus = true;
             if let Some(win) = self.windows.iter().find(|w| w.id == fid) {
                 let cx = win.float_x + win.width / 2;
                 let cy = win.float_y + win.height / 2;
@@ -257,10 +310,13 @@ impl WindowManager {
             }
         }
 
+        let reclaim = self.reclaim_layer_shell_focus;
         if let Some(float_id) = self.focused_floating {
             if let Some(win) = self.windows.iter().find(|w| w.id == float_id) {
                 for seat in self.seats.values() {
-                    seat.proxy.focus_window(&win.proxy);
+                    if should_apply_seat_focus(seat.layer_shell_focus, reclaim) {
+                        seat.proxy.focus_window(&win.proxy);
+                    }
                 }
             }
         } else {
@@ -271,13 +327,17 @@ impl WindowManager {
                     let wid = active_win.window_id;
                     if let Some(win) = self.windows.iter().find(|w| w.id == wid) {
                         for seat in self.seats.values() {
-                            seat.proxy.focus_window(&win.proxy);
+                            if should_apply_seat_focus(seat.layer_shell_focus, reclaim) {
+                                seat.proxy.focus_window(&win.proxy);
+                            }
                         }
                     }
                 } else {
                     // Empty frame — clear focus
                     for seat in self.seats.values() {
-                        seat.proxy.clear_focus();
+                        if should_apply_seat_focus(seat.layer_shell_focus, reclaim) {
+                            seat.proxy.clear_focus();
+                        }
                     }
                 }
             }
@@ -690,6 +750,10 @@ mod tests {
             identifier: None,
             width: 800,
             height: 600,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
             last_proposed_width: 1916,
             last_proposed_height: 1052,
             last_bounds_width: 1916,
@@ -700,12 +764,18 @@ mod tests {
             frame_id: Some(fid),
             floating: true,
             fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
             capture_sessions: 0,
             prefers_ssd: true,
             floating_kind: FloatingKind::Dialog,
             float_x: 100,
             float_y: 100,
             pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
             float_positioned: true,
             pointer_move_requested: None,
             pointer_resize_requested: None,
@@ -772,6 +842,10 @@ mod tests {
             identifier: None,
             width: 0,
             height: 0,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
             last_proposed_width: 0,
             last_proposed_height: 0,
             last_bounds_width: 0,
@@ -782,12 +856,18 @@ mod tests {
             frame_id: Some(fid),
             floating: false,
             fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
             capture_sessions: 0,
             prefers_ssd: true,
             floating_kind: FloatingKind::Dialog,
             float_x: 0,
             float_y: 0,
             pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
             float_positioned: false,
             pointer_move_requested: None,
             pointer_resize_requested: None,
@@ -817,5 +897,26 @@ mod tests {
             (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
             (expected_w, expected_h)
         );
+    }
+
+    #[test]
+    fn should_apply_seat_focus_respects_layer_shell_focus_modes() {
+        use crate::actions::Action;
+        use crate::layout::Direction;
+
+        assert!(should_apply_seat_focus(LayerShellFocus::None, false));
+        assert!(should_apply_seat_focus(LayerShellFocus::None, true));
+        assert!(!should_apply_seat_focus(LayerShellFocus::NonExclusive, false));
+        assert!(should_apply_seat_focus(LayerShellFocus::NonExclusive, true));
+        assert!(!should_apply_seat_focus(LayerShellFocus::Exclusive, false));
+        assert!(!should_apply_seat_focus(LayerShellFocus::Exclusive, true));
+
+        assert!(!Action::None.reclaims_layer_shell_focus());
+        assert!(!Action::Spawn(vec!["pactl".into()]).reclaims_layer_shell_focus());
+        assert!(!Action::SpawnLauncher.reclaims_layer_shell_focus());
+        assert!(!Action::SpawnTerminal.reclaims_layer_shell_focus());
+        assert!(Action::FocusDirection(Direction::Left).reclaims_layer_shell_focus());
+        assert!(Action::SwitchWorkspace("2".into()).reclaims_layer_shell_focus());
+        assert!(Action::ToggleFullscreen.reclaims_layer_shell_focus());
     }
 }

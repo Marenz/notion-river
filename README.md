@@ -58,7 +58,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 ### Floating
 - **Auto-float dialogs** — parented windows and fixed-hint popups float automatically
 - **Auto-float notifications** — untitled popups (e.g. Thunderbird) float in the top-right corner
-- **Drag to move** — `Super+LMB` moves floating windows
+- **Drag to move & resize** — `Super+LMB` moves floating windows; `Super+RMB` resizes them from the nearest corner with a live `W × H` size pill (and CSD floating windows also support native client-initiated titlebar drag and edge resize)
 - **Focus-follows-mouse** — hover over a floating window to focus it
 - **Keyboard control** — `Super+C` closes the focused floating window
 - **Borders** — floating windows get a colored border matching your theme
@@ -77,7 +77,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 
 ### Pointer
 - **Drag & drop** — `Super+LMB` moves windows between frames with visual split preview
-- **Resize splits** — `Super+RMB` adjusts split boundaries
+- **Resize splits & floating windows** — `Super+RMB` adjusts split boundaries or resizes floating windows
 - **Tab-specific drag** — clicking a non-active tab and dragging moves *that* tab
 - **Focus-follows-mouse** — works across frames, monitors, and floating windows
 
@@ -89,6 +89,7 @@ The result: a predictable, stable workspace that doesn't rearrange itself.
 
 ### Other
 - **State persistence** — layout, windows, tabs, bindings survive reboots
+- **Native Wayland window & layer-shell integration** — honors client fullscreen requests (e.g. browser video players, `mpv`, games), advertises accurate WM capabilities to CSD apps, keeps the default layer-shell output synced to the focused monitor, and preserves keyboard focus on `on-demand` layer-shell surfaces
 - **IPC control socket** — `notion-ctl` for scripting and rofi integration
 - **HiDPI** — Cairo+Pango rendering, wp_viewporter, clean 1.5x scaling
 - **XWayland** — support for legacy X11 apps (Steam, etc.)
@@ -195,10 +196,11 @@ rofi's `combi` modi is avoided for a separate reason: it swallows the
 script-modi selection callback, so a single custom modi that owns the whole
 list is the clean solution.
 
-The wrapper targets the focused output by name (`-m <output>`): notion-river
-reports every output at position `0,0` to layer-shell clients, so coordinate
-placement does not work and rofi would otherwise always open on the same
-monitor.
+The wrapper also passes `-m <output>` for the focused monitor so rofi targets
+the right output even on older versions or configurations that pick an explicit
+monitor (notion-river also keeps River's default layer-shell output synced to
+the focused monitor for launchers and notification daemons that leave the
+output unspecified).
 
 The launcher, its `notion-rofi-window-mode` script-modi, and `notion-ctl` are
 all installed to `PATH` by the packages. The optional
@@ -389,7 +391,7 @@ secondary leader.
 | Binding | Action |
 |---|---|
 | `Super+LMB drag` | Move window (tiled: between frames with preview; floating: reposition) |
-| `Super+RMB drag` | Resize split boundaries |
+| `Super+RMB drag` | Resize split boundaries or floating windows (nearest corner) |
 | Click tab bar | Switch tab |
 | Hover | Focus follows mouse |
 
