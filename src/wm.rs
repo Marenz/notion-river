@@ -13,11 +13,13 @@ use crate::layout::{FloatRect, FrameId, Rect, WindowRef};
 use crate::workspace::{OutputId, WorkspaceId, WorkspaceManager};
 
 use crate::protocol::{
+    river_layer_shell_output_v1::RiverLayerShellOutputV1,
+    river_layer_shell_seat_v1::RiverLayerShellSeatV1,
     river_node_v1::RiverNodeV1,
     river_pointer_binding_v1::RiverPointerBindingV1,
     river_seat_v1::{Modifiers, RiverSeatV1},
     river_window_manager_v1::RiverWindowManagerV1,
-    river_window_v1::{Edges, RiverWindowV1},
+    river_window_v1::{Capabilities, Edges, RiverWindowV1},
     river_xkb_binding_v1::RiverXkbBindingV1,
     river_xkb_bindings_v1::RiverXkbBindingsV1,
 };
@@ -37,6 +39,10 @@ pub struct AppData {
     /// Map from OutputId to river_output_v1 proxy (for fullscreen etc).
     pub river_outputs:
         std::collections::HashMap<u64, crate::protocol::river_output_v1::RiverOutputV1>,
+    /// Map from OutputId to river_layer_shell_output_v1 proxy (for set_default and cleanup).
+    pub river_layer_shell_outputs: std::collections::HashMap<u64, RiverLayerShellOutputV1>,
+    /// Map from RiverSeatV1 ObjectId to river_layer_shell_seat_v1 proxy (for cleanup).
+    pub river_layer_shell_seats: std::collections::HashMap<ObjectId, RiverLayerShellSeatV1>,
     /// Map from wl_output global name (u32) to connector name string.
     pub wl_output_names: std::collections::HashMap<u32, String>,
     /// Buffered wl_output mode data for globals that arrived before the
@@ -81,6 +87,8 @@ impl Default for AppData {
             wp_viewporter: None,
             wl_output_map: std::collections::HashMap::new(),
             river_outputs: std::collections::HashMap::new(),
+            river_layer_shell_outputs: std::collections::HashMap::new(),
+            river_layer_shell_seats: std::collections::HashMap::new(),
             wl_output_names: std::collections::HashMap::new(),
             wl_output_modes: std::collections::HashMap::new(),
             wl_output_scales: std::collections::HashMap::new(),
@@ -144,8 +152,13 @@ pub struct WindowManager {
     /// Last `(mode, session_locked)` applied to seat XKB bindings, avoiding
     /// redundant enable/disable requests on every manage cycle.
     last_applied_binding_mode: Option<(InputMode, bool)>,
-    /// Whether a layer-shell surface (e.g. rofi overlay) has keyboard focus.
-    pub layer_shell_has_focus: bool,
+    /// Last output marked as default for new layer-shell surfaces via `set_default`.
+    pub last_default_layer_output: Option<OutputId>,
+    /// Set during a manage cycle when the user explicitly interacts with a
+    /// managed window/frame or triggers a focus-reclaiming action so
+    /// `apply_window_management` can take focus back from a non-exclusive
+    /// (`on-demand`) layer-shell surface.
+    pub reclaim_layer_shell_focus: bool,
     /// IPC state for waybar workspace display.
     pub ipc: Option<crate::ipc::IpcState>,
     /// App-to-frame bindings for window placement.
@@ -175,6 +188,27 @@ pub struct WindowManager {
     pub forget_monitors_pending: bool,
 }
 
+/// Client-initiated fullscreen state change pending for the next manage cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenRequest {
+    Enter(Option<OutputId>),
+    Exit,
+}
+
+/// Per-seat layer-shell keyboard focus state reported by `river_layer_shell_seat_v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerShellFocus {
+    #[default]
+    None,
+    NonExclusive,
+    Exclusive,
+}
+
+/// Grace window after a floating resize release or fullscreen exit during which
+/// a lagging in-flight `Dimensions` commit does not discard `float_target_size`
+/// or `float_resize_anchor`, and after which stale anchors expire automatically.
+pub const FLOAT_TARGET_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A window tracked by the WM.
 #[derive(Debug)]
 pub struct ManagedWindow {
@@ -188,6 +222,11 @@ pub struct ManagedWindow {
     pub identifier: Option<String>,
     pub width: i32,
     pub height: i32,
+    /// Client-advertised min/max dimension hints (`0` = unconstrained).
+    pub min_width: i32,
+    pub min_height: i32,
+    pub max_width: i32,
+    pub max_height: i32,
     /// Last dimensions proposed to the client via propose_dimensions.
     pub last_proposed_width: i32,
     pub last_proposed_height: i32,
@@ -204,6 +243,10 @@ pub struct ManagedWindow {
     /// Whether this window is floating.
     pub floating: bool,
     pub fullscreen: bool,
+    /// Output on which this window is currently fullscreen, if any.
+    pub fullscreen_output: Option<OutputId>,
+    /// Client `fullscreen_requested` / `exit_fullscreen_requested` queued for manage.
+    pub pending_fullscreen_request: Option<FullscreenRequest>,
     /// Number of active screen-capture sessions involving this window.
     pub capture_sessions: u32,
     /// Whether the window prefers server-side decorations.
@@ -215,6 +258,19 @@ pub struct ManagedWindow {
     pub float_y: i32,
     /// Saved floating geometry before entering fullscreen, restored on exit.
     pub pre_fullscreen_float: Option<(i32, i32, i32, i32)>,
+    /// Authoritative WM-requested size for a floating window (during interactive
+    /// resize or while restoring `pre_fullscreen_float`; `(0, 0)` asks the client
+    /// to pick its natural size after exiting startup fullscreen).
+    pub float_target_size: Option<(i32, i32)>,
+    /// Timestamp when `float_target_size` was last set or refreshed at release.
+    pub float_target_set_at: Option<std::time::Instant>,
+    /// Previous non-target `(width, height)` committed after release, used to
+    /// detect client clamping (two identical non-target commits in a row).
+    pub float_last_committed_mismatch: Option<(i32, i32)>,
+    /// Pinned opposite-edge coordinates `(right, bottom)` while resizing a
+    /// floating window's left/top edge so the opposite edge stays stationary
+    /// across client dimension commits.
+    pub float_resize_anchor: Option<(Option<i32>, Option<i32>)>,
     /// Whether this floating window has been positioned with its real dimensions.
     pub float_positioned: bool,
     pub pointer_move_requested: Option<RiverSeatV1>,
@@ -244,7 +300,15 @@ pub struct Seat {
     #[allow(dead_code)]
     pub focused_window: Option<RiverWindowV1>,
     pub hovered: Option<RiverWindowV1>,
+    /// Last hovered window ID seen during `handle_pending_actions` so a fresh
+    /// `PointerEnter` onto a window reclaims `NonExclusive` layer-shell focus
+    /// when focus-follows-mouse is enabled.
+    pub last_hovered_window: Option<u64>,
     pub interacted: Option<RiverWindowV1>,
+    /// Set when the user interacts with a WM shell surface (e.g. clicks an empty frame).
+    pub shell_interacted: bool,
+    /// Current layer-shell keyboard focus state for this seat.
+    pub layer_shell_focus: LayerShellFocus,
     pub xkb_bindings: HashMap<ObjectId, XkbBindingEntry>,
     pub pointer_bindings: HashMap<ObjectId, PointerBindingEntry>,
     pub pending_action: Action,
@@ -345,6 +409,15 @@ pub enum SeatOp {
         /// The floating split's area at drag start, to normalize the pointer.
         start_area: Rect,
     },
+    /// Resize a floating window by dragging one or two edges.
+    ResizeFloating {
+        window_id: u64,
+        edges: Edges,
+        start_x: i32,
+        start_y: i32,
+        start_width: i32,
+        start_height: i32,
+    },
 }
 
 impl WindowManager {
@@ -392,7 +465,8 @@ impl WindowManager {
             suppress_interaction: false,
             session_locked: false,
             last_applied_binding_mode: None,
-            layer_shell_has_focus: false,
+            last_default_layer_output: None,
+            reclaim_layer_shell_focus: false,
             ipc: None,
             app_bindings: crate::app_bindings::AppBindings::load(),
             drag_preview: crate::decorations::DragPreview::default(),
@@ -417,6 +491,21 @@ impl WindowManager {
         Ok(())
     }
 
+    /// Whether any seat currently has keyboard focus on a layer-shell surface.
+    pub fn any_layer_shell_focus(&self) -> bool {
+        self.seats
+            .values()
+            .any(|s| s.layer_shell_focus != LayerShellFocus::None)
+    }
+
+    /// Whether any seat currently has *exclusive* layer-shell keyboard focus
+    /// (e.g. a launcher overlay like rofi).
+    pub fn any_exclusive_layer_shell_focus(&self) -> bool {
+        self.seats
+            .values()
+            .any(|s| s.layer_shell_focus == LayerShellFocus::Exclusive)
+    }
+
     // ── Manage/Render cycle ──────────────────────────────────────────────
 
     pub fn handle_manage_start(
@@ -427,6 +516,7 @@ impl WindowManager {
             u64,
             crate::protocol::river_output_v1::RiverOutputV1,
         >,
+        river_layer_shell_outputs: &std::collections::HashMap<u64, RiverLayerShellOutputV1>,
         qh: &QueueHandle<AppData>,
     ) {
         let manage_t0 = std::time::Instant::now();
@@ -453,6 +543,7 @@ impl WindowManager {
         let t_actions = manage_t0.elapsed();
         self.handle_control_requests(river_outputs);
         let t_control = manage_t0.elapsed();
+        self.handle_client_window_requests(river_outputs);
         // Apply live pointer resize/move deltas during manage (including any
         // final delta arriving in the same cycle as OpRelease) so
         // `apply_window_management` proposes the updated dimensions on the
@@ -462,6 +553,8 @@ impl WindowManager {
         self.enforce_app_bindings();
         let t_bindings = manage_t0.elapsed();
         self.apply_window_management(proxy);
+        self.reclaim_layer_shell_focus = false;
+        self.update_default_layer_shell_output(river_layer_shell_outputs);
         let t_wm = manage_t0.elapsed();
         self.update_binding_modes();
 
@@ -603,12 +696,15 @@ impl WindowManager {
             match req {
                 crate::control::ControlRequest::FocusWindow(id) => {
                     self.focus_window_by_id(id);
+                    self.reclaim_layer_shell_focus = true;
                 }
                 crate::control::ControlRequest::FocusWindowByIdentifier(identifier) => {
                     self.focus_window_by_identifier(&identifier);
+                    self.reclaim_layer_shell_focus = true;
                 }
                 crate::control::ControlRequest::SwitchWorkspace(name) => {
                     self.switch_workspace_hiding_hidden_windows(&name);
+                    self.reclaim_layer_shell_focus = true;
                 }
                 crate::control::ControlRequest::MoveWorkspace { name, output, reply } => {
                     let result = self.move_workspace_to_output(name.as_deref(), &output, river_outputs);
@@ -892,11 +988,78 @@ impl WindowManager {
         }
     }
 
-    /// Collect all frames whose live window dimensions should be displayed
-    /// during the current pointer or keyboard resize.
+    /// Collect all frames (and any floating windows being resized) whose live
+    /// dimensions should be displayed during the current pointer or keyboard resize.
     pub(crate) fn collect_resize_size_targets(&self) -> Vec<crate::decorations::ResizeSizeTarget> {
         let gap = self.config.general.gap as i32;
         let border = self.config.general.border_width as i32;
+        let mut targets = Vec::new();
+
+        // Interactive resize of a floating window shows a pill centered over
+        // that floating window with its live target dimensions. Keep collecting
+        // other seats' tiled targets rather than returning early.
+        let mut seen_floating = std::collections::HashSet::new();
+        let accent_active = crate::config::hex_to_argb(&self.config.appearance.active_border);
+        for seat in self.seats.values() {
+            if seat.op_release {
+                continue;
+            }
+            if let SeatOp::ResizeFloating { window_id, .. } = seat.op
+                && seen_floating.insert(window_id)
+                && let Some(win) = self
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id && w.floating && !w.fullscreen && !w.closed)
+            {
+                let (width, height) = win.float_target_size.unwrap_or((win.width, win.height));
+                let cx = win.float_x + win.width / 2;
+                let cy = win.float_y + win.height / 2;
+                let output = self
+                    .workspaces
+                    .outputs
+                    .iter()
+                    .find(|o| {
+                        !o.removed
+                            && cx >= o.x
+                            && cx < o.x + o.width
+                            && cy >= o.y
+                            && cy < o.y + o.height
+                    })
+                    .or_else(|| {
+                        win.frame_id.and_then(|fid| {
+                            self.workspaces
+                                .workspaces
+                                .iter()
+                                .find(|ws| ws.root.find_frame(fid).is_some())
+                                .and_then(|ws| ws.active_output)
+                                .and_then(|oid| self.workspaces.output(oid))
+                        })
+                    })
+                    .or_else(|| {
+                        self.workspaces
+                            .focused_workspace()
+                            .active_output
+                            .and_then(|oid| self.workspaces.output(oid))
+                    });
+                if let Some(output) = output {
+                    let anchor = Rect::new(
+                        win.float_x,
+                        win.float_y,
+                        win.width.max(1),
+                        win.height.max(1),
+                    );
+                    targets.push(crate::decorations::ResizeSizeTarget {
+                        frame_id: win.frame_id.unwrap_or(FrameId(0)),
+                        anchor,
+                        bounds: output.usable_rect(),
+                        width,
+                        height,
+                        accent_color: accent_active,
+                        fractional_scale: output.fractional_scale(),
+                    });
+                }
+            }
+        }
 
         let pointer_target: Option<(WorkspaceId, Vec<FrameId>)> =
             self.seats.values().find_map(|s| {
@@ -965,12 +1128,11 @@ impl WindowManager {
             });
 
         let (ws_id, frame_ids, accent_color) = if let Some((ws_id, ids)) = pointer_target {
-            let accent = crate::config::hex_to_argb(&self.config.appearance.active_border);
-            (ws_id, ids, accent)
+            (ws_id, ids, accent_active)
         } else if self.mode == InputMode::Resize {
             let ws_id = self.workspaces.focused_workspace;
             let Some(ws) = self.workspaces.workspaces.get(ws_id.0) else {
-                return Vec::new();
+                return targets;
             };
             let mut ids = vec![ws.focused_frame];
             // Only show previously resized split siblings while focus remains
@@ -981,26 +1143,25 @@ impl WindowManager {
             let accent = crate::config::hex_to_argb(crate::rendering::RESIZE_MODE_BORDER_HEX);
             (ws_id, ids, accent)
         } else {
-            return Vec::new();
+            return targets;
         };
 
         let Some(ws) = self.workspaces.workspaces.get(ws_id.0) else {
-            return Vec::new();
+            return targets;
         };
         let Some(output) = ws.active_output.and_then(|oid| self.workspaces.output(oid)) else {
-            return Vec::new();
+            return targets;
         };
         let area = output.usable_rect();
         let fractional_scale = output.fractional_scale();
 
         let target_set: std::collections::HashSet<FrameId> = frame_ids.into_iter().collect();
         if target_set.is_empty() {
-            return Vec::new();
+            return targets;
         }
 
         let layouts = ws.root.calculate_layout(area, gap);
         let all_ids = ws.root.all_frame_ids();
-        let mut targets = Vec::new();
 
         for (frame_id, rect) in layouts {
             if !target_set.contains(&frame_id) {
@@ -1103,7 +1264,9 @@ impl WindowManager {
             for seat in self.seats.values_mut() {
                 seat.resizing_windows.retain(|wid| *wid != *id);
                 match &seat.op {
-                    SeatOp::Move { window_id, .. } | SeatOp::Resize { window_id, .. }
+                    SeatOp::Move { window_id, .. }
+                    | SeatOp::Resize { window_id, .. }
+                    | SeatOp::ResizeFloating { window_id, .. }
                         if *window_id == *id =>
                     {
                         end_resize_ids.append(&mut seat.resizing_windows);
@@ -1135,7 +1298,7 @@ impl WindowManager {
         self.windows.retain(|w| !w.closed);
     }
 
-    fn remove_closed_outputs(&mut self) {
+    pub(crate) fn remove_closed_outputs(&mut self) {
         let removed: Vec<OutputId> = self
             .workspaces
             .outputs
@@ -1145,6 +1308,28 @@ impl WindowManager {
             .collect();
         if removed.is_empty() {
             return;
+        }
+        // Per river-window-management-v1, removing the output a window is
+        // fullscreen on implicitly exits fullscreen server-side in this manage
+        // sequence; mirror that locally and inform the client.
+        for win in &mut self.windows {
+            if win.fullscreen
+                && win
+                    .fullscreen_output
+                    .is_some_and(|oid| removed.contains(&oid))
+            {
+                win.handle_fullscreen_output_removed();
+                log::info!(
+                    "Cleared fullscreen state for window {} after its output was removed",
+                    win.id
+                );
+            }
+        }
+        if self
+            .last_default_layer_output
+            .is_some_and(|oid| removed.contains(&oid))
+        {
+            self.last_default_layer_output = None;
         }
         for id in &removed {
             self.workspaces.remove_output(*id);
@@ -1211,7 +1396,13 @@ impl WindowManager {
             .collect();
 
         let mut revealed_bound_ws = false;
+        let mut mapped_visible_tiled_window = false;
         for window in self.windows.iter_mut().filter(|w| w.new) {
+            // Inform every new window (both tiled and floating) of the exact
+            // capabilities notion-river implements so CSD clients hide
+            // unsupported maximize/minimize/window-menu buttons.
+            window.proxy.set_capabilities(Capabilities::Fullscreen);
+
             let title_preview: String = window.title.chars().take(40).collect();
             log::info!(
                 "Placing window '{}' (id={}, identifier={:?}, title='{}')",
@@ -1365,6 +1556,12 @@ impl WindowManager {
                     frame.add_window_quiet(win_ref);
                 } else {
                     frame.add_window(win_ref);
+                    if self.workspaces.workspaces[target_ws_idx]
+                        .active_output
+                        .is_some()
+                    {
+                        mapped_visible_tiled_window = true;
+                    }
                 }
                 window.frame_id = Some(frame_id);
             }
@@ -1375,6 +1572,9 @@ impl WindowManager {
                 .proxy
                 .set_tiled(Edges::Left | Edges::Right | Edges::Top | Edges::Bottom);
             window.new = false;
+        }
+        if mapped_visible_tiled_window {
+            self.reclaim_layer_shell_focus = true;
         }
         if revealed_bound_ws {
             self.hide_hidden_workspace_windows();
@@ -1539,32 +1739,44 @@ impl WindowManager {
     ) {
         // Collect actions from all seats first — we need to know if there's
         // a keyboard action before applying focus-follows-mouse
-        let actions: Vec<(Action, Option<u64>)> = self
+        let actions: Vec<(Action, Option<u64>, bool)> = self
             .seats
             .values_mut()
             .map(|seat| {
                 let action = std::mem::replace(&mut seat.pending_action, Action::None);
+                let shell_interacted = std::mem::take(&mut seat.shell_interacted);
                 (
                     action,
                     seat.interacted.take().map(|w| w.id().protocol_id() as u64),
+                    shell_interacted,
                 )
             })
             .collect();
 
+        // Intentionally drop (rather than defer) client fullscreen and pointer
+        // requests arriving while the session is locked so nothing fires
+        // unexpectedly upon unlock.
         if self.session_locked {
             return;
         }
-        let has_keyboard_action = actions.iter().any(|(a, _)| !matches!(a, Action::None));
+        let has_keyboard_action = actions.iter().any(|(a, _, _)| !matches!(a, Action::None));
+        if actions.iter().any(|(a, _, _)| a.reclaims_layer_shell_focus()) {
+            self.reclaim_layer_shell_focus = true;
+        }
 
         // Handle window interactions (click-to-focus, tab switching)
         // Skip if a tab click was just processed (would override the tab switch)
         let suppress = self.suppress_interaction;
         self.suppress_interaction = false;
-        for (_, interacted_id) in &actions {
+        for (_, interacted_id, shell_interacted) in &actions {
+            if *shell_interacted {
+                self.reclaim_layer_shell_focus = true;
+            }
             if suppress {
-                break;
+                continue;
             }
             if let Some(wid) = interacted_id {
+                self.reclaim_layer_shell_focus = true;
                 // Check if this is a floating window
                 let is_floating = self
                     .windows
@@ -1632,16 +1844,38 @@ impl WindowManager {
         }
 
         // Focus-follows-mouse (including floating windows).
-        // Pause FFM while a pointer drag/resize op is active or a layer-shell
-        // surface (e.g. rofi) holds keyboard focus so focus isn't stolen mid-op.
+        // Pause FFM while a pointer drag/resize op is active or an *exclusive*
+        // layer-shell surface (e.g. rofi) holds keyboard focus so focus isn't
+        // stolen mid-op. For *non-exclusive* layer-shell focus (e.g. waybar or
+        // an on-demand popup), keep focus on the layer surface while the
+        // pointer stays off windows, but reclaim focus as soon as the pointer
+        // newly enters any managed window (`PointerEnter`).
+        let mut hover_reclaimed = false;
+        for seat in self.seats.values_mut() {
+            let cur_hovered = seat.hovered.as_ref().map(|w| w.id().protocol_id() as u64);
+            let prev_hovered = seat.last_hovered_window;
+            seat.last_hovered_window = cur_hovered;
+            if self.config.general.focus_follows_mouse
+                && seat.layer_shell_focus == LayerShellFocus::NonExclusive
+                && cur_hovered.is_some()
+                && cur_hovered != prev_hovered
+            {
+                hover_reclaimed = true;
+            }
+        }
+
         let has_active_seat_op = self
             .seats
             .values()
             .any(|s| !matches!(s.op, SeatOp::None) || s.op_release);
+        if hover_reclaimed && !has_keyboard_action && !has_active_seat_op {
+            self.reclaim_layer_shell_focus = true;
+        }
         if self.config.general.focus_follows_mouse
             && !has_keyboard_action
             && !has_active_seat_op
-            && !self.layer_shell_has_focus
+            && !self.any_exclusive_layer_shell_focus()
+            && (!self.any_layer_shell_focus() || self.reclaim_layer_shell_focus)
         {
             // Check if pointer is hovering a floating window
             let hovered_floating: Option<u64> = self.seats.values().find_map(|seat| {
@@ -1676,8 +1910,287 @@ impl WindowManager {
             }
         }
 
-        for (action, _) in actions {
+        for (action, _, _) in actions {
             self.perform_action(action, wm_proxy, river_outputs);
+        }
+    }
+
+    /// Start a pointer seat operation (`Move`, `Resize`, `ResizeEmpty`,
+    /// `ResizeFloat`, `ResizeFloating`) on `seat_id` during a manage sequence.
+    /// Cleans up any stale resize state, initializes floating-resize tracking,
+    /// sends `inform_resize_start` to affected windows, and starts the pointer op.
+    pub(crate) fn start_seat_op(&mut self, seat_id: &ObjectId, op: SeatOp) -> bool {
+        if !self.seats.contains_key(seat_id) {
+            return false;
+        }
+        // Refuse a concurrent floating resize on the same window from another
+        // seat so two seats cannot fight over `float_target_size` / anchor.
+        if let SeatOp::ResizeFloating { window_id, .. } = op {
+            let other_seat_resizing = self.seats.iter().any(|(id, s)| {
+                id != seat_id
+                    && !s.op_release
+                    && matches!(s.op, SeatOp::ResizeFloating { window_id: wid, .. } if wid == window_id)
+            });
+            if other_seat_resizing {
+                return false;
+            }
+        }
+        self.reclaim_layer_shell_focus = true;
+
+        // End any stale interactive resize on this seat before starting a new
+        // op so `resizing` never leaks.
+        let stale_resizing: Vec<u64> = self
+            .seats
+            .get_mut(seat_id)
+            .map(|s| std::mem::take(&mut s.resizing_windows))
+            .unwrap_or_default();
+        self.end_resize_for_windows(&stale_resizing);
+
+        match &op {
+            SeatOp::Move { window_id, .. } => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == *window_id) {
+                    win.float_resize_anchor = None;
+                }
+            }
+            SeatOp::ResizeFloating {
+                window_id,
+                edges,
+                start_x,
+                start_y,
+                start_width,
+                start_height,
+            } => {
+                let now = std::time::Instant::now();
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == *window_id) {
+                    win.set_float_target_size((*start_width, *start_height), now);
+                    win.float_resize_anchor = Some(crate::pointer_ops::floating_resize_anchor(
+                        *edges,
+                        *start_x,
+                        *start_y,
+                        *start_width,
+                        *start_height,
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        let resizing_windows = self.active_windows_for_resize_op(&op);
+        for &wid in &resizing_windows {
+            if let Some(win) = self.windows.iter().find(|w| w.id == wid && !w.closed) {
+                win.proxy.inform_resize_start();
+            }
+        }
+
+        if let Some(seat) = self.seats.get_mut(seat_id) {
+            seat.proxy.op_start_pointer();
+            seat.op_dx = 0;
+            seat.op_dy = 0;
+            seat.op_prev_dx = 0;
+            seat.op_prev_dy = 0;
+            seat.op_start_pointer_x = seat.pointer_x;
+            seat.op_start_pointer_y = seat.pointer_y;
+            seat.resizing_windows = resizing_windows;
+            seat.op = op;
+            return true;
+        }
+        false
+    }
+
+    /// Whether `wid` is currently displayed on a visible workspace (active tab
+    /// for tiled windows, visible owning workspace for floating windows).
+    pub(crate) fn is_window_visible_for_client_request(&self, wid: u64) -> bool {
+        let Some(win) = self.windows.iter().find(|w| w.id == wid && !w.closed) else {
+            return false;
+        };
+        if win.floating {
+            return win.frame_id.is_some_and(|fid| {
+                self.workspaces
+                    .visible_workspaces()
+                    .iter()
+                    .any(|ws| ws.root.find_frame(fid).is_some())
+            });
+        }
+        self.workspaces.visible_workspaces().iter().any(|ws| {
+            ws.root
+                .find_frame_with_window(wid)
+                .and_then(|fid| ws.root.find_frame(fid))
+                .and_then(|frame| frame.active_window())
+                .is_some_and(|active| active.window_id == wid)
+        })
+    }
+
+    /// Process client-initiated `fullscreen_requested`,
+    /// `exit_fullscreen_requested`, `pointer_move_requested`, and
+    /// `pointer_resize_requested` events during `handle_manage_start`.
+    ///
+    /// Always drains pending requests every cycle so stale requests never
+    /// execute on a later manage cycle (e.g. after unlocking the session).
+    pub(crate) fn handle_client_window_requests(
+        &mut self,
+        river_outputs: &std::collections::HashMap<
+            u64,
+            crate::protocol::river_output_v1::RiverOutputV1,
+        >,
+    ) {
+        let mut fullscreen_reqs: Vec<(u64, FullscreenRequest)> = Vec::new();
+        let mut move_reqs: Vec<(u64, ObjectId)> = Vec::new();
+        let mut resize_reqs: Vec<(u64, ObjectId, Edges)> = Vec::new();
+
+        for win in &mut self.windows {
+            if let Some(req) = win.pending_fullscreen_request.take() {
+                fullscreen_reqs.push((win.id, req));
+            }
+            if let Some(seat) = win.pointer_move_requested.take() {
+                move_reqs.push((win.id, seat.id()));
+            }
+            if let Some(seat) = win.pointer_resize_requested.take() {
+                let edges = std::mem::replace(&mut win.pointer_resize_requested_edges, Edges::None);
+                resize_reqs.push((win.id, seat.id(), edges));
+            }
+        }
+
+        // Intentionally drop (rather than defer) client fullscreen and pointer
+        // requests arriving while the session is locked so nothing fires
+        // unexpectedly upon unlock.
+        if self.session_locked {
+            return;
+        }
+
+        for (wid, req) in fullscreen_reqs {
+            match req {
+                FullscreenRequest::Enter(requested_output) => {
+                    if self.is_window_visible_for_client_request(wid) {
+                        self.enter_fullscreen(wid, requested_output, river_outputs);
+                    } else {
+                        log::debug!(
+                            "Ignoring client fullscreen_requested for hidden/inactive window {wid}"
+                        );
+                    }
+                }
+                FullscreenRequest::Exit => {
+                    self.exit_fullscreen(wid);
+                }
+            }
+        }
+
+        for (wid, seat_id) in move_reqs {
+            if !self.is_window_visible_for_client_request(wid) {
+                continue;
+            }
+            let seat_idle = self
+                .seats
+                .get(&seat_id)
+                .is_some_and(|s| !s.removed && matches!(s.op, SeatOp::None) && !s.op_release);
+            if !seat_idle {
+                continue;
+            }
+            let Some((start_x, start_y)) = self
+                .windows
+                .iter()
+                .find(|w| w.id == wid && w.floating && !w.fullscreen && !w.closed)
+                .map(|w| (w.float_x, w.float_y))
+            else {
+                continue;
+            };
+            log::info!(
+                "Client pointer_move_requested on floating window {wid} at ({start_x},{start_y})"
+            );
+            if self.start_seat_op(
+                &seat_id,
+                SeatOp::Move {
+                    window_id: wid,
+                    start_x,
+                    start_y,
+                },
+            ) {
+                self.focused_floating = Some(wid);
+            }
+        }
+
+        for (wid, seat_id, edges) in resize_reqs {
+            // Guard against empty or contradictory opposing edges.
+            if edges == Edges::None
+                || (edges.contains(Edges::Left) && edges.contains(Edges::Right))
+                || (edges.contains(Edges::Top) && edges.contains(Edges::Bottom))
+            {
+                continue;
+            }
+            if !self.is_window_visible_for_client_request(wid) {
+                continue;
+            }
+            let seat_idle = self
+                .seats
+                .get(&seat_id)
+                .is_some_and(|s| !s.removed && matches!(s.op, SeatOp::None) && !s.op_release);
+            if !seat_idle {
+                continue;
+            }
+            let Some((start_x, start_y, start_width, start_height)) = self
+                .windows
+                .iter()
+                .find(|w| {
+                    w.id == wid
+                        && w.floating
+                        && !w.fullscreen
+                        && !w.closed
+                        && w.width > 0
+                        && w.height > 0
+                })
+                .map(|w| (w.float_x, w.float_y, w.width, w.height))
+            else {
+                continue;
+            };
+            log::info!(
+                "Client pointer_resize_requested on floating window {wid} ({start_width}x{start_height}, edges={edges:?})"
+            );
+            if self.start_seat_op(
+                &seat_id,
+                SeatOp::ResizeFloating {
+                    window_id: wid,
+                    edges,
+                    start_x,
+                    start_y,
+                    start_width,
+                    start_height,
+                },
+            ) {
+                self.focused_floating = Some(wid);
+            }
+        }
+    }
+
+    /// Keep `river_layer_shell_output_v1.set_default()` synced to the focused
+    /// workspace's output so launchers/notifications without an explicit output
+    /// open on the focused monitor.
+    pub(crate) fn update_default_layer_shell_output(
+        &mut self,
+        layer_shell_outputs: &std::collections::HashMap<u64, RiverLayerShellOutputV1>,
+    ) {
+        let desired = self
+            .workspaces
+            .focused_workspace()
+            .active_output
+            .filter(|&oid| {
+                self.workspaces.output(oid).is_some_and(|o| !o.removed)
+                    && layer_shell_outputs.contains_key(&oid.0)
+            })
+            .or_else(|| {
+                self.workspaces
+                    .outputs
+                    .iter()
+                    .find(|o| !o.removed && layer_shell_outputs.contains_key(&o.id.0))
+                    .map(|o| o.id)
+            });
+
+        if desired != self.last_default_layer_output {
+            if let Some(oid) = desired
+                && let Some(ls_out) = layer_shell_outputs.get(&oid.0)
+            {
+                ls_out.set_default();
+                log::debug!("Set default layer-shell output to {oid:?}");
+            }
+            self.last_default_layer_output = desired;
         }
     }
 
@@ -1736,6 +2249,7 @@ impl WindowManager {
                     .unwrap_or_default();
                 (*workspace_id, ids, None)
             }
+            SeatOp::ResizeFloating { window_id, .. } => return vec![*window_id],
             _ => return Vec::new(),
         };
 
@@ -1803,17 +2317,36 @@ impl WindowManager {
 
         // Now clear the ops and end interactive resize on every affected window
         let mut ended_resize_ids: Vec<u64> = Vec::new();
+        let mut released_floating_ids: Vec<u64> = Vec::new();
         for seat in self.seats.values_mut() {
             if seat.op_release {
                 ended_resize_ids.append(&mut seat.resizing_windows);
-                if let SeatOp::Resize { window_id, .. } = &seat.op
-                    && !ended_resize_ids.contains(window_id)
-                {
-                    ended_resize_ids.push(*window_id);
+                match &seat.op {
+                    SeatOp::Resize { window_id, .. } => {
+                        if !ended_resize_ids.contains(window_id) {
+                            ended_resize_ids.push(*window_id);
+                        }
+                    }
+                    SeatOp::ResizeFloating { window_id, .. } => {
+                        if !ended_resize_ids.contains(window_id) {
+                            ended_resize_ids.push(*window_id);
+                        }
+                        if !released_floating_ids.contains(window_id) {
+                            released_floating_ids.push(*window_id);
+                        }
+                    }
+                    _ => {}
                 }
                 seat.proxy.op_end();
                 seat.op = SeatOp::None;
                 seat.op_release = false;
+            }
+        }
+        let now = std::time::Instant::now();
+        for wid in released_floating_ids {
+            if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid && !w.closed) {
+                win.float_target_set_at = Some(now);
+                win.float_last_committed_mismatch = None;
             }
         }
         self.end_resize_for_windows(&ended_resize_ids);
@@ -1866,7 +2399,10 @@ impl Seat {
             removed: false,
             focused_window: None,
             hovered: None,
+            last_hovered_window: None,
             interacted: None,
+            shell_interacted: false,
+            layer_shell_focus: LayerShellFocus::None,
             xkb_bindings: HashMap::new(),
             pointer_bindings: HashMap::new(),
             pending_action: Action::None,
@@ -1898,6 +2434,10 @@ impl ManagedWindow {
             identifier: None,
             width: 0,
             height: 0,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
             last_proposed_width: 0,
             last_proposed_height: 0,
             last_bounds_width: 0,
@@ -1908,16 +2448,163 @@ impl ManagedWindow {
             frame_id: None,
             floating: false,
             fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
             capture_sessions: 0,
             prefers_ssd: false,
             floating_kind: FloatingKind::Dialog,
             float_x: 100,
             float_y: 100,
             pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
             float_positioned: false,
             pointer_move_requested: None,
             pointer_resize_requested: None,
             pointer_resize_requested_edges: Edges::None,
+        }
+    }
+
+    /// Record an authoritative floating target size with its settle timestamp.
+    pub fn set_float_target_size(&mut self, target: (i32, i32), now: std::time::Instant) {
+        self.float_target_size = Some(target);
+        self.float_target_set_at = Some(now);
+        self.float_last_committed_mismatch = None;
+    }
+
+    /// Clear all pending floating resize target and opposite-edge anchor state.
+    pub fn clear_float_resize_state(&mut self) {
+        self.float_target_size = None;
+        self.float_target_set_at = None;
+        self.float_last_committed_mismatch = None;
+        self.float_resize_anchor = None;
+    }
+
+    /// Update floating geometry/target tracking on a `river_window_v1.dimensions`
+    /// commit. Returns `true` when `manage_dirty()` should be requested so an
+    /// unpositioned floating window recenters promptly once its natural size lands.
+    pub fn apply_floating_dimensions(
+        &mut self,
+        width: i32,
+        height: i32,
+        is_actively_resizing: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if is_actively_resizing {
+            if let Some((anchor_right, anchor_bottom)) = self.float_resize_anchor {
+                if let Some(right) = anchor_right {
+                    self.float_x = right - width;
+                }
+                if let Some(bottom) = anchor_bottom {
+                    self.float_y = bottom - height;
+                }
+            }
+            self.float_target_set_at = Some(now);
+            return false;
+        }
+
+        // Expire stale post-release target/anchor before applying any anchor so
+        // an unrelated later self-resize can never teleport the window.
+        if self
+            .float_target_set_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= FLOAT_TARGET_SETTLE_WINDOW)
+        {
+            self.clear_float_resize_state();
+            return !self.float_positioned;
+        }
+
+        if let Some((tw, th)) = self.float_target_size {
+            if let Some((anchor_right, anchor_bottom)) = self.float_resize_anchor {
+                if let Some(right) = anchor_right {
+                    self.float_x = right - width;
+                }
+                if let Some(bottom) = anchor_bottom {
+                    self.float_y = bottom - height;
+                }
+            }
+            if (tw, th) == (0, 0)
+                || (width, height) == (tw, th)
+                || self.float_last_committed_mismatch == Some((width, height))
+            {
+                self.clear_float_resize_state();
+                return !self.float_positioned;
+            }
+            // Lagging mid-drag / pre-restore commit: keep target alive so
+            // apply_window_management does not echo this intermediate size.
+            self.float_last_committed_mismatch = Some((width, height));
+            return false;
+        }
+
+        self.float_resize_anchor = None;
+        !self.float_positioned
+    }
+
+    /// Exit fullscreen via River protocol requests and reset cached dimensions
+    /// so `apply_window_management` re-proposes the authoritative geometry in
+    /// the same manage cycle.
+    pub fn exit_fullscreen_state(&mut self) {
+        let now = std::time::Instant::now();
+        self.proxy.exit_fullscreen();
+        self.proxy.inform_not_fullscreen();
+        self.fullscreen = false;
+        self.fullscreen_output = None;
+        // Use -1 so both (0, 0) natural-size proposals and positive dimensions
+        // are guaranteed to fire in the same manage cycle.
+        self.last_proposed_width = -1;
+        self.last_proposed_height = -1;
+        self.last_bounds_width = 0;
+        self.last_bounds_height = 0;
+        self.clear_float_resize_state();
+        if self.floating {
+            if let Some((fx, fy, fw, fh)) = self.pre_fullscreen_float.take() {
+                self.float_x = fx;
+                self.float_y = fy;
+                self.float_positioned = true;
+                if fw > 0 && fh > 0 {
+                    self.set_float_target_size((fw, fh), now);
+                } else {
+                    self.set_float_target_size((0, 0), now);
+                }
+            } else {
+                // Window started fullscreen before committing any non-fullscreen
+                // geometry: let the client pick its natural size and recenter
+                // once those dimensions arrive.
+                self.float_positioned = false;
+                self.set_float_target_size((0, 0), now);
+            }
+        } else {
+            self.pre_fullscreen_float = None;
+        }
+    }
+
+    /// Mirror River's implicit `exit_fullscreen` when the output this window
+    /// was fullscreen on is removed.
+    pub fn handle_fullscreen_output_removed(&mut self) {
+        let now = std::time::Instant::now();
+        self.proxy.inform_not_fullscreen();
+        self.fullscreen = false;
+        self.fullscreen_output = None;
+        self.last_proposed_width = -1;
+        self.last_proposed_height = -1;
+        self.last_bounds_width = 0;
+        self.last_bounds_height = 0;
+        self.clear_float_resize_state();
+        if self.floating {
+            self.float_positioned = false;
+            if let Some((_fx, _fy, fw, fh)) = self.pre_fullscreen_float.take()
+                && fw > 0
+                && fh > 0
+            {
+                // Saved coordinates lived on the removed output; recenter on a
+                // surviving output once the pre-fullscreen size commits.
+                self.set_float_target_size((fw, fh), now);
+            } else {
+                self.set_float_target_size((0, 0), now);
+            }
+        } else {
+            self.pre_fullscreen_float = None;
         }
     }
 
@@ -1928,6 +2615,7 @@ impl ManagedWindow {
     }
 
     pub fn position_floating(&mut self, area: Rect) {
+        self.float_resize_anchor = None;
         let (win_w, win_h) = self.floating_dimensions();
         match self.floating_kind {
             FloatingKind::Notification => {
@@ -2260,6 +2948,10 @@ mod tests {
                 identifier: None,
                 width: 954,
                 height: 1052,
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
                 last_proposed_width: 954,
                 last_proposed_height: 1052,
                 last_bounds_width: 954,
@@ -2270,12 +2962,18 @@ mod tests {
                 frame_id: Some(fid),
                 floating: false,
                 fullscreen: false,
+                fullscreen_output: None,
+                pending_fullscreen_request: None,
                 capture_sessions: 0,
                 prefers_ssd: true,
                 floating_kind: FloatingKind::Dialog,
                 float_x: 0,
                 float_y: 0,
                 pre_fullscreen_float: None,
+                float_target_size: None,
+                float_target_set_at: None,
+                float_last_committed_mismatch: None,
+                float_resize_anchor: None,
                 float_positioned: false,
                 pointer_move_requested: None,
                 pointer_resize_requested: None,
@@ -2359,6 +3057,10 @@ mod tests {
                 identifier: None,
                 width: 954,
                 height: 1052,
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
                 last_proposed_width: 954,
                 last_proposed_height: 1052,
                 last_bounds_width: 954,
@@ -2369,12 +3071,18 @@ mod tests {
                 frame_id: Some(fid),
                 floating: false,
                 fullscreen: false,
+                fullscreen_output: None,
+                pending_fullscreen_request: None,
                 capture_sessions: 0,
                 prefers_ssd: true,
                 floating_kind: FloatingKind::Dialog,
                 float_x: 0,
                 float_y: 0,
                 pre_fullscreen_float: None,
+                float_target_size: None,
+                float_target_set_at: None,
+                float_last_committed_mismatch: None,
+                float_resize_anchor: None,
                 float_positioned: false,
                 pointer_move_requested: None,
                 pointer_resize_requested: None,
@@ -2432,6 +3140,10 @@ mod tests {
                 identifier: None,
                 width: 800,
                 height: 600,
+                min_width: 0,
+                min_height: 0,
+                max_width: 0,
+                max_height: 0,
                 last_proposed_width: 800,
                 last_proposed_height: 600,
                 last_bounds_width: 800,
@@ -2442,12 +3154,18 @@ mod tests {
                 frame_id: Some(fid),
                 floating: false,
                 fullscreen: false,
+                fullscreen_output: None,
+                pending_fullscreen_request: None,
                 capture_sessions: 0,
                 prefers_ssd: true,
                 floating_kind: FloatingKind::Dialog,
                 float_x: 0,
                 float_y: 0,
                 pre_fullscreen_float: None,
+                float_target_size: None,
+                float_target_set_at: None,
+                float_last_committed_mismatch: None,
+                float_resize_anchor: None,
                 float_positioned: false,
                 pointer_move_requested: None,
                 pointer_resize_requested: None,
@@ -2459,5 +3177,536 @@ mod tests {
         // Open window 10 has last_proposed_* reset so it re-proposes; closed window 20 is untouched.
         assert_eq!((wm.windows[0].last_proposed_width, wm.windows[0].last_proposed_height), (0, 0));
         assert_eq!((wm.windows[1].last_proposed_width, wm.windows[1].last_proposed_height), (800, 600));
+    }
+
+    #[test]
+    fn client_fullscreen_request_honored_only_for_visible_active_window() {
+        use crate::protocol::river_output_v1::RiverOutputV1;
+
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let mut tree = SplitNode::single_frame();
+        let fid = tree.first_frame_id();
+        tree.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "mpv".into(),
+            title: "bg".into(),
+        });
+        tree.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "mpv".into(),
+            title: "active".into(),
+        });
+        // Window 20 is now the active tab; window 10 is a background tab.
+        let mut wm = make_test_wm(tree);
+        let hidden_fid = wm.workspaces.workspaces[1].focused_frame;
+        wm.workspaces.workspaces[1]
+            .root
+            .find_frame_mut(hidden_fid)
+            .unwrap()
+            .add_window(WindowRef {
+                window_id: 30,
+                app_id: "mpv".into(),
+                title: "hidden".into(),
+            });
+
+        let make_win = |id: u64, frame_id: FrameId| ManagedWindow {
+            proxy: RiverWindowV1::inert(backend.clone()),
+            node: RiverNodeV1::inert(backend.clone()),
+            id,
+            app_id: "mpv".into(),
+            title: "video".into(),
+            identifier: None,
+            width: 800,
+            height: 600,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            last_proposed_width: 800,
+            last_proposed_height: 600,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
+            new: false,
+            closed: false,
+            frame_id: Some(frame_id),
+            floating: false,
+            fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
+            capture_sessions: 0,
+            prefers_ssd: true,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 0,
+            float_y: 0,
+            pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
+            float_positioned: false,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: Edges::None,
+        };
+
+        wm.windows.push(make_win(10, fid));
+        wm.windows.push(make_win(20, fid));
+        wm.windows.push(make_win(30, hidden_fid));
+
+        let mut river_outputs = HashMap::new();
+        river_outputs.insert(1, RiverOutputV1::inert(backend.clone()));
+
+        // All three request fullscreen: only active visible window 20 enters.
+        for w in &mut wm.windows {
+            w.pending_fullscreen_request = Some(FullscreenRequest::Enter(None));
+        }
+        wm.handle_client_window_requests(&river_outputs);
+
+        assert!(!wm.windows[0].fullscreen, "background tab must not steal fullscreen");
+        assert!(wm.windows[1].fullscreen, "visible active tab must honor fullscreen");
+        assert!(!wm.windows[2].fullscreen, "hidden workspace window must not steal fullscreen");
+        assert!(wm.windows.iter().all(|w| w.pending_fullscreen_request.is_none()));
+
+        // Session locked drains and ignores requests.
+        wm.session_locked = true;
+        wm.windows[1].pending_fullscreen_request = Some(FullscreenRequest::Exit);
+        wm.handle_client_window_requests(&river_outputs);
+        assert!(wm.windows[1].fullscreen);
+        assert!(wm.windows[1].pending_fullscreen_request.is_none());
+
+        // Unlocked exit request exits fullscreen cleanly.
+        wm.session_locked = false;
+        wm.windows[1].pending_fullscreen_request = Some(FullscreenRequest::Exit);
+        wm.handle_client_window_requests(&river_outputs);
+        assert!(!wm.windows[1].fullscreen);
+    }
+
+    #[test]
+    fn client_csd_move_and_resize_honor_visible_floating_only() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let mut tree = SplitNode::single_frame();
+        let fid = tree.first_frame_id();
+        tree.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "tiled".into(),
+            title: "tiled".into(),
+        });
+        let mut wm = make_test_wm(tree);
+        let seat_proxy = RiverSeatV1::inert(backend.clone());
+        let seat_id = seat_proxy.id();
+        wm.seats.insert(seat_id.clone(), Seat::new(seat_proxy.clone()));
+
+        let make_win = |id: u64, floating: bool| ManagedWindow {
+            proxy: RiverWindowV1::inert(backend.clone()),
+            node: RiverNodeV1::inert(backend.clone()),
+            id,
+            app_id: "app".into(),
+            title: "win".into(),
+            identifier: None,
+            width: 500,
+            height: 400,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
+            last_proposed_width: 500,
+            last_proposed_height: 400,
+            last_bounds_width: 0,
+            last_bounds_height: 0,
+            needs_post_map_repropose: false,
+            new: false,
+            closed: false,
+            frame_id: Some(fid),
+            floating,
+            fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
+            capture_sessions: 0,
+            prefers_ssd: false,
+            floating_kind: FloatingKind::Dialog,
+            float_x: 200,
+            float_y: 150,
+            pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
+            float_positioned: true,
+            pointer_move_requested: None,
+            pointer_resize_requested: None,
+            pointer_resize_requested_edges: Edges::None,
+        };
+
+        wm.windows.push(make_win(10, false));
+        wm.windows.push(make_win(20, true));
+
+        // Tiled window's CSD move/resize request is ignored and drained.
+        wm.windows[0].pointer_move_requested = Some(seat_proxy.clone());
+        wm.windows[0].pointer_resize_requested = Some(seat_proxy.clone());
+        wm.windows[0].pointer_resize_requested_edges = Edges::Right | Edges::Bottom;
+        wm.handle_client_window_requests(&HashMap::new());
+        assert!(matches!(wm.seats[&seat_id].op, SeatOp::None));
+        assert!(wm.windows[0].pointer_move_requested.is_none());
+        assert!(wm.windows[0].pointer_resize_requested.is_none());
+
+        // Floating window with invalid opposing edges is ignored.
+        wm.windows[1].pointer_resize_requested = Some(seat_proxy.clone());
+        wm.windows[1].pointer_resize_requested_edges = Edges::Left | Edges::Right;
+        wm.handle_client_window_requests(&HashMap::new());
+        assert!(matches!(wm.seats[&seat_id].op, SeatOp::None));
+
+        // Valid floating CSD resize starts ResizeFloating and tracks live target + badge.
+        wm.windows[1].pointer_resize_requested = Some(seat_proxy.clone());
+        wm.windows[1].pointer_resize_requested_edges = Edges::Left | Edges::Top;
+        wm.handle_client_window_requests(&HashMap::new());
+        assert!(matches!(
+            wm.seats[&seat_id].op,
+            SeatOp::ResizeFloating {
+                window_id: 20,
+                edges,
+                start_x: 200,
+                start_y: 150,
+                start_width: 500,
+                start_height: 400,
+            } if edges == (Edges::Left | Edges::Top)
+        ));
+        assert_eq!(wm.seats[&seat_id].resizing_windows, vec![20]);
+        assert_eq!(wm.windows[1].float_resize_anchor, Some((Some(700), Some(550))));
+
+        // Dragging top-left by (-60, -40) grows target size to 560x440 and shows size badge.
+        wm.seats.get_mut(&seat_id).unwrap().op_dx = -60;
+        wm.seats.get_mut(&seat_id).unwrap().op_dy = -40;
+        wm.handle_seat_ops();
+        assert_eq!(wm.windows[1].float_target_size, Some((560, 440)));
+
+        let targets = wm.collect_resize_size_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].width, targets[0].height), (560, 440));
+
+        // Release ends op, resets last_proposed_* so apply_window_management proposes 560x440.
+        wm.seats.get_mut(&seat_id).unwrap().op_release = true;
+        wm.finish_released_seat_ops();
+        assert!(matches!(wm.seats[&seat_id].op, SeatOp::None));
+        assert_eq!(
+            (
+                wm.windows[1].last_proposed_width,
+                wm.windows[1].last_proposed_height
+            ),
+            (0, 0)
+        );
+        wm.apply_window_management(&RiverWindowManagerV1::inert(backend.clone()));
+        assert_eq!(
+            (
+                wm.windows[1].last_proposed_width,
+                wm.windows[1].last_proposed_height
+            ),
+            (560, 440)
+        );
+
+        // Floating CSD move starts SeatOp::Move when seat is idle.
+        wm.windows[1].pointer_move_requested = Some(seat_proxy);
+        wm.handle_client_window_requests(&HashMap::new());
+        assert!(matches!(
+            wm.seats[&seat_id].op,
+            SeatOp::Move {
+                window_id: 20,
+                start_x: 200,
+                start_y: 150,
+            }
+        ));
+        assert_eq!(wm.windows[1].float_resize_anchor, None);
+    }
+
+    #[test]
+    fn default_layer_shell_output_tracks_focus_and_resets_on_removal() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+
+        let tree = SplitNode::single_frame();
+        let mut wm = make_test_wm(tree);
+        let mut out2 = Output::new(OutputId(2));
+        out2.x = 1920;
+        out2.y = 0;
+        out2.width = 1920;
+        out2.height = 1080;
+        wm.workspaces.outputs.push(out2);
+        wm.workspaces.workspaces[1].active_output = Some(OutputId(2));
+
+        let mut ls_outputs = HashMap::new();
+        ls_outputs.insert(1, RiverLayerShellOutputV1::inert(backend.clone()));
+        ls_outputs.insert(2, RiverLayerShellOutputV1::inert(backend.clone()));
+
+        wm.update_default_layer_shell_output(&ls_outputs);
+        assert_eq!(wm.last_default_layer_output, Some(OutputId(1)));
+
+        // Focusing workspace on output 2 updates default layer-shell output.
+        wm.workspaces.focused_workspace = WorkspaceId(1);
+        wm.update_default_layer_shell_output(&ls_outputs);
+        assert_eq!(wm.last_default_layer_output, Some(OutputId(2)));
+
+        // Removing output 2 clears cached default and falls back to surviving output 1.
+        wm.workspaces.outputs[1].removed = true;
+        ls_outputs.remove(&2);
+        wm.remove_closed_outputs();
+        assert_eq!(wm.last_default_layer_output, None);
+        wm.update_default_layer_shell_output(&ls_outputs);
+        assert_eq!(wm.last_default_layer_output, Some(OutputId(1)));
+    }
+
+    #[test]
+    fn non_exclusive_layer_shell_focus_preserved_off_window_and_reclaimed_on_hover() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let backend = conn.backend().downgrade();
+        let wm_proxy = RiverWindowManagerV1::inert(backend.clone());
+
+        let mut tree = SplitNode::hsplit(0.5);
+        let ids = tree.all_frame_ids();
+        tree.find_frame_mut(ids[0]).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "foot".into(),
+            title: "left".into(),
+        });
+        tree.find_frame_mut(ids[1]).unwrap().add_window(WindowRef {
+            window_id: 20,
+            app_id: "foot".into(),
+            title: "right".into(),
+        });
+
+        let mut wm = make_test_wm(tree);
+        wm.config.general.focus_follows_mouse = true;
+        // All inert proxies report protocol_id() == 0; give the right frame
+        // window_id 0 (while keeping the left frame at 10) so hovering
+        // `win2_proxy` uniquely resolves to ids[1].
+        let win2_proxy = RiverWindowV1::inert(backend.clone());
+        let wid2 = win2_proxy.id().protocol_id() as u64;
+        wm.workspaces.workspaces[0]
+            .root
+            .find_frame_mut(ids[1])
+            .unwrap()
+            .windows[0]
+            .window_id = wid2;
+
+        let seat_proxy = RiverSeatV1::inert(backend);
+        let seat_id = seat_proxy.id();
+        wm.seats.insert(seat_id.clone(), Seat::new(seat_proxy));
+
+        // Clicking an on-demand layer surface (e.g. waybar / popup): pointer is
+        // off managed windows (`hovered = None`) and seat is NonExclusive.
+        wm.seats.get_mut(&seat_id).unwrap().layer_shell_focus = LayerShellFocus::NonExclusive;
+        wm.seats.get_mut(&seat_id).unwrap().hovered = None;
+        wm.handle_pending_actions(&wm_proxy, &HashMap::new());
+        assert!(
+            !wm.reclaim_layer_shell_focus,
+            "layer surface must keep NonExclusive focus while pointer stays off windows"
+        );
+        assert!(!crate::rendering::should_apply_seat_focus(
+            wm.seats[&seat_id].layer_shell_focus,
+            wm.reclaim_layer_shell_focus
+        ));
+
+        // Moving the pointer back onto a managed window reclaims focus via FFM.
+        wm.seats.get_mut(&seat_id).unwrap().hovered = Some(win2_proxy.clone());
+        wm.handle_pending_actions(&wm_proxy, &HashMap::new());
+        assert!(
+            wm.reclaim_layer_shell_focus,
+            "entering a window with FFM enabled must reclaim NonExclusive layer-shell focus"
+        );
+        assert_eq!(wm.workspaces.workspaces[0].focused_frame, ids[1]);
+        assert!(crate::rendering::should_apply_seat_focus(
+            wm.seats[&seat_id].layer_shell_focus,
+            wm.reclaim_layer_shell_focus
+        ));
+
+        // Exclusive layer-shell focus (e.g. rofi) must NOT be reclaimed by hover.
+        wm.reclaim_layer_shell_focus = false;
+        wm.seats.get_mut(&seat_id).unwrap().layer_shell_focus = LayerShellFocus::Exclusive;
+        wm.seats.get_mut(&seat_id).unwrap().hovered = None;
+        wm.seats.get_mut(&seat_id).unwrap().pointer_x = 100;
+        wm.seats.get_mut(&seat_id).unwrap().pointer_y = 100;
+        wm.handle_pending_actions(&wm_proxy, &HashMap::new());
+        assert!(!wm.reclaim_layer_shell_focus);
+        assert_eq!(wm.workspaces.workspaces[0].focused_frame, ids[1]);
+    }
+
+    #[test]
+    fn floating_resize_ignores_lagging_dimensions_and_expires_stale_anchor() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+        let wm_proxy = RiverWindowManagerV1::inert(backend.clone());
+
+        let tree = SplitNode::single_frame();
+        let fid = tree.first_frame_id();
+        let mut wm = make_test_wm(tree);
+
+        let mut win = ManagedWindow::new(RiverWindowV1::inert(backend), &qh);
+        win.id = 20;
+        win.new = false;
+        win.floating = true;
+        win.float_positioned = true;
+        win.frame_id = Some(fid);
+        win.float_x = 200;
+        win.float_y = 150;
+        win.width = 500;
+        win.height = 400;
+        win.last_proposed_width = 560;
+        win.last_proposed_height = 440;
+        let t0 = std::time::Instant::now();
+        win.set_float_target_size((560, 440), t0);
+        win.float_resize_anchor = Some((Some(700), Some(550)));
+        wm.windows.push(win);
+
+        // A lagging mid-drag Dimensions commit after release must NOT clear
+        // float_target_size or cause apply_window_management to echo 520x400.
+        wm.windows[0].width = 520;
+        wm.windows[0].height = 400;
+        wm.windows[0].apply_floating_dimensions(
+            520,
+            400,
+            false,
+            t0 + std::time::Duration::from_millis(20),
+        );
+        assert_eq!(wm.windows[0].float_target_size, Some((560, 440)));
+        assert_eq!((wm.windows[0].float_x, wm.windows[0].float_y), (180, 150));
+        wm.apply_window_management(&wm_proxy);
+        assert_eq!(
+            (
+                wm.windows[0].last_proposed_width,
+                wm.windows[0].last_proposed_height
+            ),
+            (560, 440)
+        );
+
+        // Once the target 560x440 commits, both target and anchor clear cleanly.
+        wm.windows[0].width = 560;
+        wm.windows[0].height = 440;
+        wm.windows[0].apply_floating_dimensions(
+            560,
+            440,
+            false,
+            t0 + std::time::Duration::from_millis(40),
+        );
+        assert_eq!((wm.windows[0].float_x, wm.windows[0].float_y), (140, 110));
+        assert_eq!(wm.windows[0].float_target_size, None);
+        assert_eq!(wm.windows[0].float_resize_anchor, None);
+
+        // Two identical non-target commits (client clamped) also settle cleanly.
+        wm.windows[0].set_float_target_size((600, 500), t0);
+        wm.windows[0].float_resize_anchor = Some((Some(700), Some(550)));
+        wm.windows[0].apply_floating_dimensions(
+            580,
+            500,
+            false,
+            t0 + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(wm.windows[0].float_target_size, Some((600, 500)));
+        wm.windows[0].apply_floating_dimensions(
+            580,
+            500,
+            false,
+            t0 + std::time::Duration::from_millis(25),
+        );
+        assert_eq!(wm.windows[0].float_target_size, None);
+        assert_eq!(wm.windows[0].float_resize_anchor, None);
+
+        // An anchor that outlives FLOAT_TARGET_SETTLE_WINDOW expires BEFORE
+        // applying, so an unrelated later self-resize never teleports float_x/y.
+        wm.windows[0].float_x = 1200;
+        wm.windows[0].float_y = 300;
+        wm.windows[0].set_float_target_size((560, 440), t0);
+        wm.windows[0].float_resize_anchor = Some((Some(700), Some(550)));
+        wm.windows[0].apply_floating_dimensions(
+            620,
+            480,
+            false,
+            t0 + FLOAT_TARGET_SETTLE_WINDOW + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(
+            (wm.windows[0].float_x, wm.windows[0].float_y),
+            (1200, 300),
+            "expired resize anchor must not teleport repositioned window"
+        );
+        assert_eq!(wm.windows[0].float_target_size, None);
+        assert_eq!(wm.windows[0].float_resize_anchor, None);
+    }
+
+    #[test]
+    fn first_cycle_fullscreen_and_dual_seat_floating_resize_guard() {
+        use crate::protocol::river_output_v1::RiverOutputV1;
+
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<AppData>();
+        let qh = queue.handle();
+        let backend = conn.backend().downgrade();
+
+        let tree = SplitNode::single_frame();
+        let fid = tree.first_frame_id();
+        let mut wm = make_test_wm(tree);
+        let mut river_outputs = HashMap::new();
+        river_outputs.insert(1, RiverOutputV1::inert(backend.clone()));
+
+        // New tiled window arriving with FullscreenRequested in its first cycle:
+        // init_new_windows places it and sets reclaim_layer_shell_focus, then
+        // handle_client_window_requests enters fullscreen immediately.
+        let mut new_win = ManagedWindow::new(RiverWindowV1::inert(backend.clone()), &qh);
+        new_win.id = 50;
+        new_win.app_id = "mpv".into();
+        new_win.title = "movie".into();
+        new_win.pending_fullscreen_request = Some(FullscreenRequest::Enter(None));
+        wm.windows.push(new_win);
+
+        wm.init_new_windows();
+        assert!(wm.reclaim_layer_shell_focus);
+        wm.handle_client_window_requests(&river_outputs);
+        assert!(wm.windows[0].fullscreen);
+        assert_eq!(wm.windows[0].fullscreen_output, Some(OutputId(1)));
+
+        // Dual-seat floating resize conflict: second seat cannot steal active ResizeFloating.
+        let mut fwin = ManagedWindow::new(RiverWindowV1::inert(backend.clone()), &qh);
+        fwin.id = 60;
+        fwin.new = false;
+        fwin.floating = true;
+        fwin.frame_id = Some(fid);
+        fwin.width = 400;
+        fwin.height = 300;
+        wm.windows.push(fwin);
+
+        // Allocate two real client object IDs so the HashMap keys are distinct
+        // (Proxy::inert() always yields ObjectId::null()).
+        let id1 = conn.display().get_registry(&qh, ()).id();
+        let id2 = conn.display().get_registry(&qh, ()).id();
+        let seat1 = RiverSeatV1::inert(backend.clone());
+        let seat2 = RiverSeatV1::inert(backend);
+        assert_ne!(id1, id2);
+        wm.seats.insert(id1.clone(), Seat::new(seat1));
+        wm.seats.insert(id2.clone(), Seat::new(seat2));
+
+        let op = SeatOp::ResizeFloating {
+            window_id: 60,
+            edges: Edges::Right | Edges::Bottom,
+            start_x: 100,
+            start_y: 100,
+            start_width: 400,
+            start_height: 300,
+        };
+        wm.start_seat_op(&id1, op.clone());
+        assert!(matches!(wm.seats[&id1].op, SeatOp::ResizeFloating { window_id: 60, .. }));
+        wm.start_seat_op(&id2, op);
+        assert!(
+            matches!(wm.seats[&id2].op, SeatOp::None),
+            "second seat must not start a concurrent ResizeFloating on the same window"
+        );
     }
 }

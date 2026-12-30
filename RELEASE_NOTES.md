@@ -10,8 +10,12 @@
 
 ## New Features
 
-<!-- Here goes the main new features and examples or instructions on how to use them -->
+- **Native app fullscreen & cleaner CSD titlebars**: Apps such as browser video players, `mpv`, and games can now enter and exit fullscreen on their own (staying on their owning monitor while background tabs and hidden workspaces are prevented from hijacking fullscreen). Client-side decorated apps are now told that only fullscreen is supported, so unsupported maximize, minimize, and window-menu buttons are hidden instead of acting as dead buttons.
+- **Resize floating windows**: Dragging a floating window with `Super+RMB` (or your configured leader + RMB) now resizes it from the nearest corner with a live `W × H` size pill, honoring the app's minimum and maximum size hints while keeping the opposite edges anchored. Floating apps with client-side decorations can also be moved by dragging their titlebar and resized by dragging their edges or corners.
+- **Launchers & popups follow the focused monitor**: Layer-shell overlays that do not pin a specific monitor (such as launchers and notification daemons) now default to whichever monitor currently has focus.
 
 ## Bug Fixes
 
-<!-- Here goes notable bug fixes that are worth a special mention or explanation -->
+- **Interactive on-demand popups can receive keyboard input**: Clicking an on-demand panel widget or popup no longer loses keyboard focus immediately on the next manage cycle; focus stays with the popup while you type and returns smoothly when you hover back onto a window (with focus-follows-mouse), click a window/tab/frame, or run a navigation keybinding.
+- **Reliable fullscreen exit & monitor disconnect handling**: Exiting fullscreen now restores tiled frame dimensions and floating window size/position immediately (including floating windows that started fullscreen without a prior size), and disconnecting a monitor cleanly exits fullscreen on any window that was fullscreen on it.
+- **Moving a workspace between monitors shifts floating fullscreen restore positions**: Moving a workspace that contains a fullscreen floating window to another monitor now moves its saved restore position to the destination monitor as well.

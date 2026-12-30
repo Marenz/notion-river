@@ -66,81 +66,15 @@ impl WindowManager {
                         .map(|win_ref| win_ref.window_id)
                 };
 
-                if let Some(wid) = floating_target.or_else(tiled_target)
-                    && let Some(win) = self.windows.iter_mut().find(|w| w.id == wid)
-                {
-                    if win.fullscreen {
-                        win.proxy.exit_fullscreen();
-                        win.proxy.inform_not_fullscreen();
-                        win.fullscreen = false;
-                        if win.floating
-                            && let Some((fx, fy, fw, fh)) = win.pre_fullscreen_float.take()
-                        {
-                            win.float_x = fx;
-                            win.float_y = fy;
-                            win.float_positioned = true;
-                            if fw > 0 && fh > 0 {
-                                win.proxy.propose_dimensions(fw, fh);
-                                win.last_proposed_width = fw;
-                                win.last_proposed_height = fh;
-                            }
-                        }
-                        log::info!("Exiting fullscreen for window {wid}");
+                if let Some(wid) = floating_target.or_else(tiled_target) {
+                    let is_fullscreen = self
+                        .windows
+                        .iter()
+                        .any(|w| w.id == wid && w.fullscreen && !w.closed);
+                    if is_fullscreen {
+                        self.exit_fullscreen(wid);
                     } else {
-                        let output_id = if win.floating {
-                            let cx = win.float_x + win.width / 2;
-                            let cy = win.float_y + win.height / 2;
-                            self.workspaces
-                                .outputs
-                                .iter()
-                                .find(|output| {
-                                    !output.removed
-                                        && cx >= output.x
-                                        && cx < output.x + output.width
-                                        && cy >= output.y
-                                        && cy < output.y + output.height
-                                })
-                                .map(|output| output.id)
-                                .or_else(|| {
-                                    self.workspaces.workspaces[self.workspaces.focused_workspace.0]
-                                        .active_output
-                                })
-                        } else {
-                            self.workspaces.workspaces[self.workspaces.focused_workspace.0]
-                                .active_output
-                        };
-                        let output_proxy = output_id.and_then(|oid| river_outputs.get(&oid.0));
-                        if let Some(output) = output_proxy {
-                            if win.floating
-                                && let Some(output_info) =
-                                    output_id.and_then(|oid| self.workspaces.output(oid))
-                            {
-                                win.pre_fullscreen_float =
-                                    Some((win.float_x, win.float_y, win.width, win.height));
-                                win.float_x = output_info.x;
-                                win.float_y = output_info.y;
-                                win.float_positioned = true;
-                                if win.last_proposed_width != output_info.width
-                                    || win.last_proposed_height != output_info.height
-                                {
-                                    win.proxy.propose_dimensions(
-                                        output_info.width,
-                                        output_info.height,
-                                    );
-                                    win.last_proposed_width = output_info.width;
-                                    win.last_proposed_height = output_info.height;
-                                }
-                            }
-                            if win.last_bounds_width != 0 || win.last_bounds_height != 0 {
-                                win.proxy.set_dimension_bounds(0, 0);
-                                win.last_bounds_width = 0;
-                                win.last_bounds_height = 0;
-                            }
-                            win.proxy.fullscreen(output);
-                            win.proxy.inform_fullscreen();
-                            win.fullscreen = true;
-                            log::info!("Entering fullscreen for window {wid}");
-                        }
+                        self.enter_fullscreen(wid, None, river_outputs);
                     }
                 }
             }
@@ -190,36 +124,42 @@ impl WindowManager {
                 let frame_id = self.workspaces.workspaces[ws_idx].focused_frame;
 
                 // If a floating window is focused, unfloat it into the focused frame.
-                if let Some(wid) = self.focused_floating.take()
-                    && let Some(win) = self
+                if let Some(wid) = self.focused_floating.take() {
+                    self.cancel_floating_resize_for_window(wid);
+                    if let Some(win) = self
                         .windows
                         .iter_mut()
                         .find(|w| w.id == wid && w.floating && !w.closed)
-                {
-                    win.floating = false;
-                    win.float_positioned = false;
-                    win.pre_fullscreen_float = None;
-                    win.frame_id = Some(frame_id);
-                    win.proxy.use_ssd();
-                    win.proxy.set_tiled(
-                        crate::protocol::river_window_v1::Edges::Left
-                            | crate::protocol::river_window_v1::Edges::Right
-                            | crate::protocol::river_window_v1::Edges::Top
-                            | crate::protocol::river_window_v1::Edges::Bottom,
-                    );
-                    let win_ref = crate::layout::WindowRef {
-                        window_id: win.id,
-                        app_id: win.app_id.clone(),
-                        title: win.title.clone(),
-                    };
-                    if let Some(frame) = self.workspaces.workspaces[ws_idx]
-                        .root
-                        .find_frame_mut(frame_id)
                     {
-                        frame.add_window(win_ref);
+                        if win.fullscreen {
+                            win.exit_fullscreen_state();
+                        }
+                        win.floating = false;
+                        win.float_positioned = false;
+                        win.pre_fullscreen_float = None;
+                        win.clear_float_resize_state();
+                        win.frame_id = Some(frame_id);
+                        win.proxy.use_ssd();
+                        win.proxy.set_tiled(
+                            crate::protocol::river_window_v1::Edges::Left
+                                | crate::protocol::river_window_v1::Edges::Right
+                                | crate::protocol::river_window_v1::Edges::Top
+                                | crate::protocol::river_window_v1::Edges::Bottom,
+                        );
+                        let win_ref = crate::layout::WindowRef {
+                            window_id: win.id,
+                            app_id: win.app_id.clone(),
+                            title: win.title.clone(),
+                        };
+                        if let Some(frame) = self.workspaces.workspaces[ws_idx]
+                            .root
+                            .find_frame_mut(frame_id)
+                        {
+                            frame.add_window(win_ref);
+                        }
+                        log::info!("Unfloated window {wid} into frame {frame_id:?}");
+                        return;
                     }
-                    log::info!("Unfloated window {wid} into frame {frame_id:?}");
-                    return;
                 }
 
                 // Otherwise, detach the active tiled window from its frame and float it.
@@ -238,6 +178,7 @@ impl WindowManager {
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
                         win.floating = true;
                         win.float_positioned = false;
+                        win.clear_float_resize_state();
                         win.frame_id = Some(frame_id);
                         win.proxy
                             .set_tiled(crate::protocol::river_window_v1::Edges::None);
@@ -445,21 +386,21 @@ impl WindowManager {
                 }
 
                 // If a floating window is focused, move its workspace anchor.
-                if let Some(wid) = self.focused_floating
-                    && let Some(win) = self
+                if let Some(wid) = self.focused_floating {
+                    self.cancel_floating_resize_for_window(wid);
+                    if let Some(win) = self
                         .windows
                         .iter_mut()
                         .find(|w| w.id == wid && w.floating && !w.closed)
-                {
-                    if win.fullscreen {
-                        win.proxy.exit_fullscreen();
-                        win.proxy.inform_not_fullscreen();
-                        win.fullscreen = false;
-                        win.pre_fullscreen_float = None;
+                    {
+                        if win.fullscreen {
+                            win.exit_fullscreen_state();
+                        }
+                        win.float_resize_anchor = None;
+                        win.frame_id = Some(target_frame);
+                        self.focused_floating = None;
+                        return;
                     }
-                    win.frame_id = Some(target_frame);
-                    self.focused_floating = None;
-                    return;
                 }
 
                 let src_frame_id = self.workspaces.workspaces[src_ws_idx].focused_frame;
@@ -484,9 +425,7 @@ impl WindowManager {
                     }
                     if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
                         if win.fullscreen {
-                            win.proxy.exit_fullscreen();
-                            win.proxy.inform_not_fullscreen();
-                            win.fullscreen = false;
+                            win.exit_fullscreen_state();
                         }
                         win.frame_id = Some(target_frame);
                     }
@@ -613,25 +552,57 @@ impl WindowManager {
         let workspace = self.workspaces.focused_workspace();
         let focused_frame = workspace.focused_frame;
         let frames = workspace.root.all_frame_ids();
-        let destination_output = workspace.active_output.and_then(|id| self.workspaces.output(id))
+        let moved_wids: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|w| w.floating && w.frame_id.is_some_and(|id| frames.contains(&id)))
+            .map(|w| w.id)
+            .collect();
+        for wid in moved_wids {
+            self.cancel_floating_resize_for_window(wid);
+        }
+        let destination_output = self
+            .workspaces
+            .focused_workspace()
+            .active_output
+            .and_then(|id| self.workspaces.output(id))
             .expect("a successful move has a connected output");
+        let dest_id = destination_output.id;
+        let dest_x = destination_output.x;
+        let dest_y = destination_output.y;
+        let dest_w = destination_output.width;
+        let dest_h = destination_output.height;
         let destination = destination_output.usable_rect();
         for win in &mut self.windows {
             if !win.frame_id.is_some_and(|id| frames.contains(&id)) {
                 continue;
             }
             if win.fullscreen {
-                if let Some(proxy) = river_outputs.get(&destination_output.id.0) {
+                if let Some(proxy) = river_outputs.get(&dest_id.0) {
                     win.proxy.fullscreen(proxy);
+                    win.fullscreen_output = Some(dest_id);
                 }
                 if win.floating {
-                    win.float_x = destination_output.x;
-                    win.float_y = destination_output.y;
-                    win.proxy.propose_dimensions(destination_output.width, destination_output.height);
-                    win.last_proposed_width = destination_output.width;
-                    win.last_proposed_height = destination_output.height;
+                    win.float_resize_anchor = None;
+                    if let Some((fx, fy, fw, fh)) = win.pre_fullscreen_float {
+                        if let Some(source) = source {
+                            let new_fx = (fx + destination.x - source.x)
+                                .clamp(destination.x, destination.x + (destination.width - fw).max(0));
+                            let new_fy = (fy + destination.y - source.y)
+                                .clamp(destination.y, destination.y + (destination.height - fh).max(0));
+                            win.pre_fullscreen_float = Some((new_fx, new_fy, fw, fh));
+                        } else {
+                            win.pre_fullscreen_float = None;
+                        }
+                    }
+                    win.float_x = dest_x;
+                    win.float_y = dest_y;
+                    win.proxy.propose_dimensions(dest_w, dest_h);
+                    win.last_proposed_width = dest_w;
+                    win.last_proposed_height = dest_h;
                 }
             } else if win.floating {
+                win.clear_float_resize_state();
                 if let Some(source) = source {
                     win.float_x = (win.float_x + destination.x - source.x)
                         .clamp(destination.x, destination.x + (destination.width - win.width).max(0));
@@ -657,18 +628,21 @@ impl WindowManager {
             .flat_map(|ws| ws.root.all_frame_ids())
             .collect();
 
+        let mut hidden_ids = Vec::new();
         for win in &mut self.windows {
             let visible = win
                 .frame_id
                 .is_some_and(|frame_id| visible_frame_ids.contains(&frame_id));
             if !visible {
                 if win.fullscreen {
-                    win.proxy.exit_fullscreen();
-                    win.proxy.inform_not_fullscreen();
-                    win.fullscreen = false;
+                    win.exit_fullscreen_state();
                 }
                 win.proxy.hide();
+                hidden_ids.push(win.id);
             }
+        }
+        for wid in hidden_ids {
+            self.cancel_floating_resize_for_window(wid);
         }
 
         if self.focused_floating.is_some_and(|fid| {
@@ -679,6 +653,234 @@ impl WindowManager {
         }) {
             self.focused_floating = None;
         }
+    }
+
+    /// Cancel any active `SeatOp::ResizeFloating` targeting `wid` and clear
+    /// its pending floating-resize target/anchor so state transitions
+    /// (fullscreen, unfloat, workspace move/hide) cannot leave a stale
+    /// interactive resize or anchor active.
+    pub(crate) fn cancel_floating_resize_for_window(&mut self, wid: u64) {
+        let mut ended = Vec::new();
+        for seat in self.seats.values_mut() {
+            if matches!(seat.op, crate::wm::SeatOp::ResizeFloating { window_id, .. } if window_id == wid)
+            {
+                ended.append(&mut seat.resizing_windows);
+                if !ended.contains(&wid) {
+                    ended.push(wid);
+                }
+                seat.proxy.op_end();
+                seat.op = crate::wm::SeatOp::None;
+                seat.op_release = false;
+            }
+        }
+        if !ended.is_empty() {
+            self.end_resize_for_windows(&ended);
+            if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
+                win.clear_float_resize_state();
+            }
+        }
+    }
+
+    /// Enter fullscreen for `wid` on its owning output (honoring
+    /// `requested_output` only when it matches the window's workspace/visual
+    /// output so a client hint cannot hijack an unrelated monitor). Used by
+    /// both `Action::ToggleFullscreen` and client
+    /// `river_window_v1.fullscreen_requested`.
+    pub(crate) fn enter_fullscreen(
+        &mut self,
+        wid: u64,
+        requested_output: Option<OutputId>,
+        river_outputs: &std::collections::HashMap<
+            u64,
+            crate::protocol::river_output_v1::RiverOutputV1,
+        >,
+    ) -> bool {
+        let Some((
+            is_floating,
+            was_fullscreen,
+            current_fs_output,
+            float_x,
+            float_y,
+            width,
+            height,
+            frame_id,
+        )) = self
+            .windows
+            .iter()
+            .find(|w| w.id == wid && !w.closed)
+            .map(|w| {
+                (
+                    w.floating,
+                    w.fullscreen,
+                    w.fullscreen_output,
+                    w.float_x,
+                    w.float_y,
+                    w.width,
+                    w.height,
+                    w.frame_id,
+                )
+            })
+        else {
+            return false;
+        };
+
+        let output_is_valid = |oid: OutputId| {
+            self.workspaces.output(oid).is_some_and(|o| !o.removed)
+                && river_outputs.contains_key(&oid.0)
+        };
+
+        let output_id = if is_floating {
+            let visual_output = {
+                let cx = float_x + width / 2;
+                let cy = float_y + height / 2;
+                self.workspaces
+                    .outputs
+                    .iter()
+                    .find(|output| {
+                        !output.removed
+                            && river_outputs.contains_key(&output.id.0)
+                            && cx >= output.x
+                            && cx < output.x + output.width
+                            && cy >= output.y
+                            && cy < output.y + output.height
+                    })
+                    .map(|output| output.id)
+            };
+            let owning_output = frame_id.and_then(|fid| {
+                self.workspaces
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.root.find_frame(fid).is_some())
+                    .and_then(|ws| ws.active_output)
+                    .filter(|&oid| output_is_valid(oid))
+            });
+            // Honor a client output hint for floating windows only if it
+            // matches the output currently showing the window's workspace or
+            // containing the window itself.
+            requested_output
+                .filter(|&oid| {
+                    output_is_valid(oid)
+                        && (Some(oid) == owning_output || Some(oid) == visual_output)
+                })
+                .or(visual_output)
+                .or(owning_output)
+                .or_else(|| {
+                    self.workspaces.workspaces[self.workspaces.focused_workspace.0]
+                        .active_output
+                        .filter(|&oid| output_is_valid(oid))
+                })
+        } else {
+            // Tiled windows always stay on their owning workspace's output so
+            // switching another monitor's workspace cannot leave them stranded
+            // covering that monitor.
+            let owning_output = self
+                .workspaces
+                .workspaces
+                .iter()
+                .find(|ws| ws.root.find_frame_with_window(wid).is_some())
+                .and_then(|ws| ws.active_output)
+                .filter(|&oid| output_is_valid(oid));
+            if let Some(req_oid) = requested_output
+                && Some(req_oid) != owning_output
+            {
+                log::debug!(
+                    "Ignoring cross-output fullscreen hint {req_oid:?} for tiled window {wid}; using owning output {owning_output:?}"
+                );
+            }
+            owning_output
+        };
+
+        let Some(oid) = output_id else {
+            return false;
+        };
+        let Some(output_proxy) = river_outputs.get(&oid.0) else {
+            return false;
+        };
+
+        // Already fullscreen on this exact output — idempotent no-op that
+        // preserves `pre_fullscreen_float`.
+        if was_fullscreen && current_fs_output == Some(oid) {
+            return true;
+        }
+
+        self.cancel_floating_resize_for_window(wid);
+
+        // If a floating window enters fullscreen on an output displaying a
+        // different workspace than its old `frame_id`, reparent its workspace
+        // anchor there so switching that output's workspace exits fullscreen.
+        let reparent_frame = if is_floating {
+            self.workspaces
+                .workspaces
+                .iter()
+                .find(|ws| ws.active_output == Some(oid))
+                .map(|ws| ws.focused_frame)
+        } else {
+            None
+        };
+
+        let output_geom = self
+            .workspaces
+            .output(oid)
+            .map(|o| (o.x, o.y, o.width, o.height));
+
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == wid && !w.closed) else {
+            return false;
+        };
+
+        win.clear_float_resize_state();
+
+        if win.floating
+            && let Some((ox, oy, ow, oh)) = output_geom
+        {
+            if let Some(new_fid) = reparent_frame {
+                win.frame_id = Some(new_fid);
+            }
+            // Only capture pre-fullscreen geometry on initial entry; re-targeting
+            // an already-fullscreen window to another output must not clobber it.
+            if !win.fullscreen {
+                win.pre_fullscreen_float = if win.width > 0 && win.height > 0 {
+                    Some((win.float_x, win.float_y, win.width, win.height))
+                } else {
+                    None
+                };
+            }
+            win.float_x = ox;
+            win.float_y = oy;
+            win.float_positioned = true;
+            if win.last_proposed_width != ow || win.last_proposed_height != oh {
+                win.proxy.propose_dimensions(ow, oh);
+                win.last_proposed_width = ow;
+                win.last_proposed_height = oh;
+            }
+        }
+
+        if win.last_bounds_width != 0 || win.last_bounds_height != 0 {
+            win.proxy.set_dimension_bounds(0, 0);
+            win.last_bounds_width = 0;
+            win.last_bounds_height = 0;
+        }
+
+        win.proxy.fullscreen(output_proxy);
+        win.proxy.inform_fullscreen();
+        win.fullscreen = true;
+        win.fullscreen_output = Some(oid);
+        log::info!("Entering fullscreen for window {wid} on {oid:?}");
+        true
+    }
+
+    /// Exit fullscreen for `wid`, resetting cached proposed/bounds dimensions
+    /// so `apply_window_management` re-proposes the authoritative geometry in
+    /// the same manage cycle.
+    pub(crate) fn exit_fullscreen(&mut self, wid: u64) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == wid && !w.closed) else {
+            return false;
+        };
+        if !win.fullscreen {
+            return false;
+        }
+        win.exit_fullscreen_state();
+        log::info!("Exiting fullscreen for window {wid}");
+        true
     }
 
     /// Find the best frame on an adjacent monitor when focus crosses a monitor boundary.
@@ -1000,6 +1202,10 @@ mod tests {
             identifier: None,
             width: 800,
             height: 600,
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 0,
             last_proposed_width: 800,
             last_proposed_height: 600,
             last_bounds_width: 0,
@@ -1010,12 +1216,18 @@ mod tests {
             frame_id: Some(frame_id),
             floating,
             fullscreen: false,
+            fullscreen_output: None,
+            pending_fullscreen_request: None,
             capture_sessions: 0,
             prefers_ssd: false,
             floating_kind: FloatingKind::Dialog,
             float_x: 100,
             float_y: 100,
             pre_fullscreen_float: None,
+            float_target_size: None,
+            float_target_set_at: None,
+            float_last_committed_mismatch: None,
+            float_resize_anchor: None,
             float_positioned: true,
             pointer_move_requested: None,
             pointer_resize_requested: None,
@@ -1100,5 +1312,232 @@ mod tests {
 
         wm.perform_unsplit();
         assert_eq!(wm.windows[0].frame_id, Some(left));
+    }
+
+    #[test]
+    fn enter_and_exit_fullscreen_restores_tiled_and_floating_geometry() {
+        use crate::protocol::river_output_v1::RiverOutputV1;
+
+        let mut root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        root.find_frame_mut(fid).unwrap().add_window(WindowRef {
+            window_id: 10,
+            app_id: "foot".into(),
+            title: "term".into(),
+        });
+        let (mut wm, wm_proxy, backend) = make_wm_and_proxies(root);
+        let mut out2 = Output::new(OutputId(2));
+        out2.x = 1920;
+        out2.y = 0;
+        out2.width = 2560;
+        out2.height = 1440;
+        wm.workspaces.outputs.push(out2);
+
+        let mut river_outputs = HashMap::new();
+        river_outputs.insert(1, RiverOutputV1::inert(backend.clone()));
+        river_outputs.insert(2, RiverOutputV1::inert(backend.clone()));
+
+        // Tiled window: entering fullscreen ignores cross-output hints so it
+        // cannot hijack another monitor, clears bounds, and exiting immediately
+        // re-proposes the tiled frame size & bounds in the same manage cycle.
+        let mut tiled = dummy_window(&backend, 10, fid, false);
+        tiled.last_bounds_width = 1916;
+        tiled.last_bounds_height = 1052;
+        wm.windows.push(tiled);
+
+        assert!(wm.enter_fullscreen(10, Some(OutputId(2)), &river_outputs));
+        assert!(wm.windows[0].fullscreen);
+        assert_eq!(
+            wm.windows[0].fullscreen_output,
+            Some(OutputId(1)),
+            "tiled window must stay on its owning workspace's output"
+        );
+        assert_eq!(
+            (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
+            (0, 0)
+        );
+
+        assert!(wm.exit_fullscreen(10));
+        assert!(!wm.windows[0].fullscreen);
+        assert_eq!(wm.windows[0].fullscreen_output, None);
+        assert_eq!(
+            (
+                wm.windows[0].last_proposed_width,
+                wm.windows[0].last_proposed_height
+            ),
+            (-1, -1)
+        );
+        wm.apply_window_management(&wm_proxy);
+        assert!(
+            wm.windows[0].last_proposed_width > 0 && wm.windows[0].last_proposed_height > 0,
+            "exiting tiled fullscreen must re-propose frame size in the same manage cycle"
+        );
+        assert_eq!(
+            (wm.windows[0].last_bounds_width, wm.windows[0].last_bounds_height),
+            (
+                wm.windows[0].last_proposed_width,
+                wm.windows[0].last_proposed_height
+            )
+        );
+
+        // Floating window: preserves pre_fullscreen_float across redundant
+        // enter calls and restores via float_target_size without being clobbered
+        // by stale fullscreen client dimensions during apply_window_management.
+        let mut floating = dummy_window(&backend, 20, fid, true);
+        floating.float_x = 250;
+        floating.float_y = 180;
+        floating.width = 640;
+        floating.height = 480;
+        wm.windows.push(floating);
+
+        assert!(wm.enter_fullscreen(20, Some(OutputId(1)), &river_outputs));
+        assert_eq!(wm.windows[1].pre_fullscreen_float, Some((250, 180, 640, 480)));
+        assert_eq!(wm.windows[1].fullscreen_output, Some(OutputId(1)));
+
+        // Simulate client committing fullscreen dimensions, then redundant enter.
+        wm.windows[1].width = 1920;
+        wm.windows[1].height = 1080;
+        assert!(wm.enter_fullscreen(20, Some(OutputId(1)), &river_outputs));
+        assert_eq!(
+            wm.windows[1].pre_fullscreen_float,
+            Some((250, 180, 640, 480)),
+            "redundant fullscreen enter must preserve original floating geometry"
+        );
+
+        assert!(wm.exit_fullscreen(20));
+        assert!(!wm.windows[1].fullscreen);
+        assert_eq!((wm.windows[1].float_x, wm.windows[1].float_y), (250, 180));
+        assert_eq!(wm.windows[1].float_target_size, Some((640, 480)));
+
+        // apply_window_management must propose the restored (640, 480), NOT the
+        // stale fullscreen (1920, 1080) still in win.width/win.height.
+        wm.apply_window_management(&wm_proxy);
+        assert_eq!(
+            (
+                wm.windows[1].last_proposed_width,
+                wm.windows[1].last_proposed_height
+            ),
+            (640, 480)
+        );
+    }
+
+    #[test]
+    fn floating_window_starting_fullscreen_restores_natural_size_and_recenters() {
+        use crate::protocol::river_output_v1::RiverOutputV1;
+
+        let root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        let (mut wm, wm_proxy, backend) = make_wm_and_proxies(root);
+        let mut river_outputs = HashMap::new();
+        river_outputs.insert(1, RiverOutputV1::inert(backend.clone()));
+
+        let mut win = dummy_window(&backend, 50, fid, true);
+        win.width = 0;
+        win.height = 0;
+        win.float_positioned = false;
+        wm.windows.push(win);
+
+        assert!(wm.enter_fullscreen(50, None, &river_outputs));
+        assert_eq!(wm.windows[0].pre_fullscreen_float, None);
+        wm.windows[0].width = 1920;
+        wm.windows[0].height = 1080;
+
+        assert!(wm.exit_fullscreen(50));
+        assert!(!wm.windows[0].float_positioned);
+        assert_eq!(wm.windows[0].float_target_size, Some((0, 0)));
+
+        // Must propose (0, 0) and NOT prematurely recenter at stale 1920x1080.
+        wm.apply_window_management(&wm_proxy);
+        assert_eq!(
+            (
+                wm.windows[0].last_proposed_width,
+                wm.windows[0].last_proposed_height
+            ),
+            (0, 0)
+        );
+        assert!(!wm.windows[0].float_positioned);
+
+        // Client commits natural 800x600 -> clears target and requests manage_dirty.
+        wm.windows[0].width = 800;
+        wm.windows[0].height = 600;
+        let should_dirty = wm.windows[0].apply_floating_dimensions(
+            800,
+            600,
+            false,
+            std::time::Instant::now(),
+        );
+        assert!(should_dirty);
+        assert_eq!(wm.windows[0].float_target_size, None);
+
+        // Next manage centers 800x600 on 1920x1080 -> (560, 240).
+        wm.apply_window_management(&wm_proxy);
+        assert!(wm.windows[0].float_positioned);
+        assert_eq!((wm.windows[0].float_x, wm.windows[0].float_y), (560, 240));
+    }
+
+    #[test]
+    fn move_workspace_to_output_clears_resize_anchor_and_shifts_pre_fullscreen_float() {
+        use crate::protocol::river_output_v1::RiverOutputV1;
+
+        let root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        let (mut wm, _wm_proxy, backend) = make_wm_and_proxies(root);
+        wm.workspaces.outputs[0].name = Some("DP-1".into());
+        let mut out2 = Output::new(OutputId(2));
+        out2.name = Some("DP-2".into());
+        out2.x = 1920;
+        out2.y = 0;
+        out2.width = 1920;
+        out2.height = 1080;
+        wm.workspaces.outputs.push(out2);
+
+        let mut river_outputs = HashMap::new();
+        river_outputs.insert(1, RiverOutputV1::inert(backend.clone()));
+        river_outputs.insert(2, RiverOutputV1::inert(backend.clone()));
+
+        let mut w_float = dummy_window(&backend, 60, fid, true);
+        w_float.float_x = 100;
+        w_float.float_y = 100;
+        w_float.float_resize_anchor = Some((Some(900), Some(700)));
+        wm.windows.push(w_float);
+
+        let mut w_fs = dummy_window(&backend, 61, fid, true);
+        w_fs.fullscreen = true;
+        w_fs.fullscreen_output = Some(OutputId(1));
+        w_fs.pre_fullscreen_float = Some((200, 150, 640, 480));
+        wm.windows.push(w_fs);
+
+        assert!(wm.move_workspace_to_output(None, "DP-2", &river_outputs).is_ok());
+        assert_eq!(wm.windows[0].float_resize_anchor, None);
+        assert_eq!(wm.windows[0].float_x, 1920 + 100);
+        assert_eq!(wm.windows[1].fullscreen_output, Some(OutputId(2)));
+        assert_eq!(
+            wm.windows[1].pre_fullscreen_float,
+            Some((1920 + 200, 150, 640, 480))
+        );
+    }
+
+    #[test]
+    fn removing_fullscreen_output_exits_fullscreen_cleanly() {
+        let root = SplitNode::single_frame();
+        let fid = root.first_frame_id();
+        let (mut wm, _wm_proxy, backend) = make_wm_and_proxies(root);
+        let mut win = dummy_window(&backend, 40, fid, true);
+        win.fullscreen = true;
+        win.fullscreen_output = Some(OutputId(1));
+        win.pre_fullscreen_float = Some((300, 200, 700, 500));
+        wm.windows.push(win);
+
+        wm.workspaces.outputs[0].removed = true;
+        wm.remove_closed_outputs();
+
+        let w = &wm.windows[0];
+        assert!(!w.fullscreen);
+        assert_eq!(w.fullscreen_output, None);
+        assert_eq!(w.float_target_size, Some((700, 500)));
+        assert!(
+            !w.float_positioned,
+            "floating window from removed output should recenter on a surviving output"
+        );
     }
 }

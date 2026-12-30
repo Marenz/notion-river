@@ -2,8 +2,100 @@
 //! detection, and cursor warping.
 
 use crate::layout::{FloatRect, FrameId, Orientation, Rect};
+use crate::protocol::river_window_v1::Edges;
 use crate::wm::{SeatOp, WindowManager};
 use crate::workspace::WorkspaceId;
+
+/// Minimum logical dimensions enforced when interactively resizing a floating
+/// window (unless the client's own `max_width`/`max_height` hint is smaller).
+pub const MIN_FLOATING_WIDTH: i32 = 120;
+pub const MIN_FLOATING_HEIGHT: i32 = 80;
+
+/// Pick the two nearest edges (one horizontal, one vertical) of a floating
+/// window for a `Leader+RMB` resize starting at `(ptr_x, ptr_y)`.
+pub fn floating_resize_edges_for_pointer(
+    win_x: i32,
+    win_y: i32,
+    win_w: i32,
+    win_h: i32,
+    ptr_x: i32,
+    ptr_y: i32,
+) -> Edges {
+    let h = if ptr_x < win_x + win_w / 2 {
+        Edges::Left
+    } else {
+        Edges::Right
+    };
+    let v = if ptr_y < win_y + win_h / 2 {
+        Edges::Top
+    } else {
+        Edges::Bottom
+    };
+    h | v
+}
+
+/// Compute the pinned opposite-edge coordinates `(right, bottom)` for a
+/// floating window resize so left/top drags keep the opposite edge stationary
+/// while waiting for the client to commit resized dimensions.
+pub fn floating_resize_anchor(
+    edges: Edges,
+    start_x: i32,
+    start_y: i32,
+    start_width: i32,
+    start_height: i32,
+) -> (Option<i32>, Option<i32>) {
+    let right = edges
+        .contains(Edges::Left)
+        .then_some(start_x.saturating_add(start_width));
+    let bottom = edges
+        .contains(Edges::Top)
+        .then_some(start_y.saturating_add(start_height));
+    (right, bottom)
+}
+
+/// Compute the target `(width, height)` for a floating window resize given the
+/// grabbed `edges`, starting dimensions, pointer delta `(dx, dy)`, and
+/// optional client min/max dimension hints (`0` = unconstrained).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_floating_resize_size(
+    edges: Edges,
+    start_width: i32,
+    start_height: i32,
+    dx: i32,
+    dy: i32,
+    min_w_hint: i32,
+    min_h_hint: i32,
+    max_w_hint: i32,
+    max_h_hint: i32,
+) -> (i32, i32) {
+    let max_w = if max_w_hint > 0 { max_w_hint } else { i32::MAX };
+    let max_h = if max_h_hint > 0 { max_h_hint } else { i32::MAX };
+    // Never force a window that is already smaller than MIN_FLOATING_* to jump
+    // larger merely on grab; keep its starting extent as the floor unless the
+    // client advertises an explicit min hint.
+    let floor_w = MIN_FLOATING_WIDTH.min(start_width.max(1));
+    let floor_h = MIN_FLOATING_HEIGHT.min(start_height.max(1));
+    let min_w = floor_w.max(min_w_hint).min(max_w).max(1);
+    let min_h = floor_h.max(min_h_hint).min(max_h).max(1);
+
+    let width = if edges.contains(Edges::Left) {
+        start_width.saturating_sub(dx).clamp(min_w, max_w)
+    } else if edges.contains(Edges::Right) {
+        start_width.saturating_add(dx).clamp(min_w, max_w)
+    } else {
+        start_width.max(1)
+    };
+
+    let height = if edges.contains(Edges::Top) {
+        start_height.saturating_sub(dy).clamp(min_h, max_h)
+    } else if edges.contains(Edges::Bottom) {
+        start_height.saturating_add(dy).clamp(min_h, max_h)
+    } else {
+        start_height.max(1)
+    };
+
+    (width, height)
+}
 
 /// Fraction of a frame's width/height taken by each split-triggering edge band.
 /// Deliberately narrow: splitting on drop is a rare action, and a fat band made
@@ -358,6 +450,16 @@ impl WindowManager {
             dx: i32,
             dy: i32,
         }
+        struct FloatWindowResizeCmd {
+            window_id: u64,
+            edges: Edges,
+            start_x: i32,
+            start_y: i32,
+            start_width: i32,
+            start_height: i32,
+            dx: i32,
+            dy: i32,
+        }
         struct TiledResizeCmd {
             workspace_id: WorkspaceId,
             pointer_x: i32,
@@ -380,6 +482,7 @@ impl WindowManager {
         }
 
         let mut float_moves: Vec<FloatMoveCmd> = Vec::new();
+        let mut float_window_resizes: Vec<FloatWindowResizeCmd> = Vec::new();
         let mut tiled_resizes: Vec<TiledResizeCmd> = Vec::new();
         let mut float_resizes: Vec<FloatResizeCmd> = Vec::new();
 
@@ -475,6 +578,25 @@ impl WindowManager {
                         dy: s.op_dy,
                     });
                 }
+                SeatOp::ResizeFloating {
+                    window_id,
+                    edges,
+                    start_x,
+                    start_y,
+                    start_width,
+                    start_height,
+                } => {
+                    float_window_resizes.push(FloatWindowResizeCmd {
+                        window_id: *window_id,
+                        edges: *edges,
+                        start_x: *start_x,
+                        start_y: *start_y,
+                        start_width: *start_width,
+                        start_height: *start_height,
+                        dx: s.op_dx,
+                        dy: s.op_dy,
+                    });
+                }
                 _ => {}
             }
         }
@@ -484,6 +606,37 @@ impl WindowManager {
             if let Some(win) = self.windows.iter_mut().find(|w| w.id == cmd.window_id) {
                 win.float_x = cmd.start_x + cmd.dx;
                 win.float_y = cmd.start_y + cmd.dy;
+            }
+        }
+
+        // Apply floating window resizes (propose target size during manage;
+        // left/top edges keep opposite edge anchored on Event::Dimensions).
+        let now = std::time::Instant::now();
+        for cmd in float_window_resizes {
+            if let Some(win) = self
+                .windows
+                .iter_mut()
+                .find(|w| w.id == cmd.window_id && w.floating && !w.fullscreen && !w.closed)
+            {
+                let (new_w, new_h) = compute_floating_resize_size(
+                    cmd.edges,
+                    cmd.start_width,
+                    cmd.start_height,
+                    cmd.dx,
+                    cmd.dy,
+                    win.min_width,
+                    win.min_height,
+                    win.max_width,
+                    win.max_height,
+                );
+                win.set_float_target_size((new_w, new_h), now);
+                win.float_resize_anchor = Some(floating_resize_anchor(
+                    cmd.edges,
+                    cmd.start_x,
+                    cmd.start_y,
+                    cmd.start_width,
+                    cmd.start_height,
+                ));
             }
         }
 
@@ -791,5 +944,104 @@ mod tests {
 
         // Tab sits above swap with a gutter between them.
         assert_eq!(swap.y - (tab.y + tab.height), PREVIEW_GUTTER);
+    }
+
+    #[test]
+    fn floating_resize_edges_quadrants() {
+        assert_eq!(
+            floating_resize_edges_for_pointer(100, 200, 400, 300, 150, 250),
+            Edges::Left | Edges::Top
+        );
+        assert_eq!(
+            floating_resize_edges_for_pointer(100, 200, 400, 300, 450, 250),
+            Edges::Right | Edges::Top
+        );
+        assert_eq!(
+            floating_resize_edges_for_pointer(100, 200, 400, 300, 150, 450),
+            Edges::Left | Edges::Bottom
+        );
+        assert_eq!(
+            floating_resize_edges_for_pointer(100, 200, 400, 300, 450, 450),
+            Edges::Right | Edges::Bottom
+        );
+    }
+
+    #[test]
+    fn floating_resize_anchor_pins_only_left_and_top() {
+        assert_eq!(
+            floating_resize_anchor(Edges::Left | Edges::Top, 100, 200, 400, 300),
+            (Some(500), Some(500))
+        );
+        assert_eq!(
+            floating_resize_anchor(Edges::Right | Edges::Bottom, 100, 200, 400, 300),
+            (None, None)
+        );
+        assert_eq!(
+            floating_resize_anchor(Edges::Left, 100, 200, 400, 300),
+            (Some(500), None)
+        );
+        assert_eq!(
+            floating_resize_anchor(Edges::Top, 100, 200, 400, 300),
+            (None, Some(500))
+        );
+    }
+
+    #[test]
+    fn compute_floating_resize_size_respects_edges_and_hints() {
+        // Dragging bottom-right outward grows both axes.
+        assert_eq!(
+            compute_floating_resize_size(Edges::Right | Edges::Bottom, 500, 400, 80, 60, 0, 0, 0, 0),
+            (580, 460)
+        );
+        // Dragging top-left outward (negative dx/dy) grows both axes.
+        assert_eq!(
+            compute_floating_resize_size(Edges::Left | Edges::Top, 500, 400, -50, -30, 0, 0, 0, 0),
+            (550, 430)
+        );
+        // Single-edge drag leaves the other axis untouched.
+        assert_eq!(
+            compute_floating_resize_size(Edges::Right, 500, 60, 40, 200, 0, 0, 0, 0),
+            (540, 60)
+        );
+        // Clamps to default minimum floor when unconstrained.
+        assert_eq!(
+            compute_floating_resize_size(Edges::Right | Edges::Bottom, 300, 200, -500, -500, 0, 0, 0, 0),
+            (MIN_FLOATING_WIDTH, MIN_FLOATING_HEIGHT)
+        );
+        // Honors client min/max dimension hints.
+        assert_eq!(
+            compute_floating_resize_size(
+                Edges::Right | Edges::Bottom,
+                500,
+                400,
+                -400,
+                400,
+                320,
+                240,
+                900,
+                600
+            ),
+            (320, 600)
+        );
+        // Small fixed-size dialog (max < MIN_FLOATING_WIDTH) clamps cleanly without panicking.
+        assert_eq!(
+            compute_floating_resize_size(
+                Edges::Right | Edges::Bottom,
+                80,
+                50,
+                100,
+                100,
+                80,
+                50,
+                80,
+                50
+            ),
+            (80, 50)
+        );
+        // Tiny floating window without hints does not jump larger merely on grab (dx=dy=0).
+        assert_eq!(
+            compute_floating_resize_size(Edges::Right | Edges::Bottom, 100, 60, 0, 0, 0, 0, 0, 0),
+            (100, 60)
+        );
     }
 }

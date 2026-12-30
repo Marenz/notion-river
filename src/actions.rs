@@ -79,6 +79,23 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether this action targets managed windows/workspaces/layout and should
+    /// reclaim keyboard focus from a non-exclusive (`on-demand`) layer-shell
+    /// surface. Spawning external commands (including media keys and launchers)
+    /// and session meta-actions leave non-exclusive layer-shell focus alone.
+    pub fn reclaims_layer_shell_focus(&self) -> bool {
+        !matches!(
+            self,
+            Action::None
+                | Action::Spawn(_)
+                | Action::SpawnTerminal
+                | Action::SpawnLauncher
+                | Action::ReloadConfig
+                | Action::Restart
+                | Action::Exit
+        )
+    }
+
     /// Parse an action from a config string + arguments.
     pub fn from_config(action: &str, args: &[String]) -> Self {
         match action {
