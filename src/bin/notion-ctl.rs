@@ -12,7 +12,7 @@ fn socket_path() -> PathBuf {
 
 fn usage() {
     eprintln!(
-        "usage:\n  notion-ctl list-windows\n  notion-ctl list-workspaces\n  notion-ctl subscribe-workspaces\n  notion-ctl subscribe-workspace <name>\n  notion-ctl subscribe-output <output-name>\n  notion-ctl focus-window <id>\n  notion-ctl focus-window-by-identifier <identifier>\n  notion-ctl switch-workspace <name>\n  notion-ctl move-workspace [workspace] <output>\n  notion-ctl bind <app_id> <workspace> <frame_index> [WxH]\n  notion-ctl unbind <app_id>\n  notion-ctl set-fixed-dimensions <app_id> <WxH|clear>\n  notion-ctl save-monitors\n  notion-ctl forget-monitors\n  notion-ctl toggle-floating-split\n  notion-ctl set-log-level <error|warn|info|debug|trace>\n  notion-ctl get-log-level"
+        "usage:\n  notion-ctl list-windows\n  notion-ctl list-workspaces\n  notion-ctl subscribe-workspaces\n  notion-ctl subscribe-workspace <name>\n  notion-ctl subscribe-output <output-name>\n  notion-ctl subscribe-modifiers <modifiers>\n  notion-ctl focus-window <id>\n  notion-ctl focus-window-by-identifier <identifier>\n  notion-ctl switch-workspace <name>\n  notion-ctl move-workspace [workspace] <output>\n  notion-ctl bind <app_id> <workspace> <frame_index> [WxH]\n  notion-ctl unbind <app_id>\n  notion-ctl set-fixed-dimensions <app_id> <WxH|clear>\n  notion-ctl save-monitors\n  notion-ctl forget-monitors\n  notion-ctl toggle-floating-split\n  notion-ctl set-log-level <error|warn|info|debug|trace>\n  notion-ctl get-log-level"
     );
 }
 
@@ -39,11 +39,17 @@ fn main() {
 
     let is_subscribe = args[0] == "subscribe-workspaces"
         || args[0] == "subscribe-workspace"
-        || args[0] == "subscribe-output";
+        || args[0] == "subscribe-output"
+        || args[0] == "subscribe-modifiers";
 
     let cmd = match args[0].as_str() {
-        "list-windows" | "list-workspaces" | "subscribe-workspaces" | "save-monitors"
-        | "forget-monitors" | "toggle-floating-split" | "get-log-level" => {
+        "list-windows"
+        | "list-workspaces"
+        | "subscribe-workspaces"
+        | "save-monitors"
+        | "forget-monitors"
+        | "toggle-floating-split"
+        | "get-log-level" => {
             if args.len() != 1 {
                 usage();
                 std::process::exit(2);
@@ -63,6 +69,13 @@ fn main() {
                 std::process::exit(2);
             }
             format!("subscribe-output {}", args[1..].join(" "))
+        }
+        "subscribe-modifiers" => {
+            if args.len() != 2 {
+                usage();
+                std::process::exit(2);
+            }
+            format!("subscribe-modifiers {}", args[1])
         }
         "focus-window" => {
             if args.len() != 2 {
@@ -153,11 +166,20 @@ fn main() {
 
     let mut stdout = std::io::stdout().lock();
     if is_subscribe {
-        // Streaming mode: read and print lines as they arrive.
+        // Streaming mode: read and print lines as they arrive. An ERR reply
+        // on the first line is a subscription failure, not an event.
         let reader = BufReader::new(stream);
+        let mut first = true;
         for line in reader.lines() {
             match line {
                 Ok(line) => {
+                    if first {
+                        first = false;
+                        if is_subscribe_error(&line) {
+                            eprintln!("{line}");
+                            std::process::exit(1);
+                        }
+                    }
                     if writeln!(stdout, "{line}").is_err() || stdout.flush().is_err() {
                         break;
                     }
@@ -186,5 +208,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn is_subscribe_error(line: &str) -> bool {
+    line.trim_start().starts_with("ERR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_error_lines_are_detected() {
+        assert!(is_subscribe_error("ERR unknown modifier 'hyper'"));
+        assert!(is_subscribe_error("  ERR missing modifier name"));
+        assert!(!is_subscribe_error("{\"state\":\"pressed\"}"));
+        assert!(!is_subscribe_error("ERR"));
     }
 }

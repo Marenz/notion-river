@@ -76,6 +76,7 @@ install -Dm644 config.example.toml %{buildroot}%{_datadir}/notion-river/examples
 install -dm755 %{buildroot}%{_datadir}/notion-river/examples/waybar
 install -Dm644 config-examples/waybar/config.jsonc %{buildroot}%{_datadir}/notion-river/examples/waybar/config.jsonc
 install -Dm644 config-examples/waybar/style.css %{buildroot}%{_datadir}/notion-river/examples/waybar/style.css
+install -Dm755 config-examples/waybar/toggle-viz-on-leader-held.sh %{buildroot}%{_datadir}/notion-river/examples/waybar/toggle-viz-on-leader-held.sh
 install -dm755 %{buildroot}%{_datadir}/notion-river/examples/rofi
 install -Dm644 config-examples/rofi/config.rasi %{buildroot}%{_datadir}/notion-river/examples/rofi/config.rasi
 install -Dm644 config-examples/rofi/catppuccin-mocha.rasi %{buildroot}%{_datadir}/notion-river/examples/rofi/catppuccin-mocha.rasi

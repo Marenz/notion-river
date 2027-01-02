@@ -3,7 +3,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::bindings::Leaders;
 use crate::ipc::Subscriber;
+use crate::modifiers::parse_modifier_subscription;
 
 use serde::Serialize;
 
@@ -80,7 +82,11 @@ pub struct ControlState {
 }
 
 impl ControlState {
-    pub fn new(subscribers: Arc<Mutex<Vec<Subscriber>>>) -> std::io::Result<Self> {
+    pub fn new(
+        subscribers: Arc<Mutex<Vec<Subscriber>>>,
+        leaders: Leaders,
+        modifiers_supported: bool,
+    ) -> std::io::Result<Self> {
         let path = socket_path();
         let listener = bind_listener(&path)?;
 
@@ -115,6 +121,8 @@ impl ControlState {
                     &snapshot_thread,
                     &subscribers_thread,
                     write_fd,
+                    &leaders,
+                    modifiers_supported,
                 );
                 if should_notify {
                     unsafe { libc::write(write_fd, b"x".as_ptr() as _, 1) };
@@ -200,6 +208,8 @@ fn handle_client(
     snapshot: &Arc<Mutex<Snapshot>>,
     subscribers: &Arc<Mutex<Vec<Subscriber>>>,
     notify_fd: std::os::fd::RawFd,
+    leaders: &Leaders,
+    modifiers_supported: bool,
 ) -> bool {
     // Try line-based read first (for subscribe-workspaces), fall back to
     // read-to-EOF for legacy clients that shutdown(Write) before we read.
@@ -238,10 +248,12 @@ fn handle_client(
     if cmd == "subscribe-workspaces"
         || cmd == "subscribe-workspace"
         || cmd == "subscribe-output"
+        || cmd == "subscribe-modifiers"
     {
         let mut stream = stream;
         let _ = stream.set_read_timeout(None);
 
+        let mut wake_main_loop = false;
         let kind = if cmd == "subscribe-output" {
             let output_name = parts.collect::<Vec<_>>().join(" ");
             if output_name.is_empty() {
@@ -271,6 +283,23 @@ fn handle_client(
                 return false;
             }
             crate::ipc::SubscriptionKind::SingleWorkspace(ws_name)
+        } else if cmd == "subscribe-modifiers" {
+            if !modifiers_supported {
+                let _ = stream.write_all(
+                    b"ERR subscribe-modifiers requires river_xkb_bindings_v1 v3\n",
+                );
+                return false;
+            }
+            let spec = parts.collect::<Vec<_>>().join(" ");
+            let triggers = match parse_modifier_subscription(&spec, leaders) {
+                Ok(triggers) => triggers,
+                Err(error) => {
+                    let _ = stream.write_all(format!("ERR {error}\n").as_bytes());
+                    return false;
+                }
+            };
+            wake_main_loop = true;
+            crate::ipc::SubscriptionKind::Modifiers(triggers)
         } else {
             // Send current full state.
             let ipc_path = std::env::var("XDG_RUNTIME_DIR")
@@ -291,13 +320,19 @@ fn handle_client(
             log::warn!("Failed to set subscriber stream non-blocking: {e}");
             return false;
         }
+        let is_modifier_sub = matches!(kind, crate::ipc::SubscriptionKind::Modifiers(_));
         subscribers.lock().unwrap().push(Subscriber {
             stream,
             kind,
             last_json: String::new(),
+            needs_initial_state: is_modifier_sub,
         });
-        log::info!("New workspace subscriber connected");
-        return false;
+        if is_modifier_sub {
+            log::info!("New modifier subscriber connected");
+        } else {
+            log::info!("New workspace subscriber connected");
+        }
+        return wake_main_loop;
     }
 
     // All other commands: write response directly on the stream.
@@ -805,7 +840,8 @@ mod tests {
         let queued = Arc::clone(&pending);
         let handler = std::thread::spawn(move || {
             handle_client(server, &queued, &Arc::new(Mutex::new(Snapshot::default())),
-                &Arc::new(Mutex::new(Vec::new())), write.as_raw_fd());
+                &Arc::new(Mutex::new(Vec::new())), write.as_raw_fd(),
+                &Leaders::default(), true);
         });
         client.write_all(format!("{command}\n").as_bytes()).unwrap();
         let mut notify = [0];
@@ -863,5 +899,95 @@ mod tests {
         assert!(parse_positive_dimensions("1920x-1").is_err());
         assert!(parse_positive_dimensions("1920*1080").is_err());
         assert!(parse_positive_dimensions("abc").is_err());
+    }
+
+    fn modifier_subscribe(
+        command: &str,
+        supported: bool,
+    ) -> (bool, Arc<Mutex<Vec<Subscriber>>>, String) {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let subscribers_thread = Arc::clone(&subscribers);
+        let leaders = Leaders::default();
+        let handler = std::thread::spawn(move || {
+            handle_client(
+                server,
+                &Arc::new(Mutex::new(Vec::new())),
+                &Arc::new(Mutex::new(Snapshot::default())),
+                &subscribers_thread,
+                -1,
+                &leaders,
+                supported,
+            )
+        });
+        client.write_all(format!("{command}\n").as_bytes()).unwrap();
+        let notified = handler.join().unwrap();
+        let mut response = String::new();
+        if subscribers.lock().unwrap().is_empty() {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = client.read_to_string(&mut response);
+        }
+        (notified, subscribers, response)
+    }
+
+    #[test]
+    fn subscribe_modifiers_registers_filter_and_wakes_main_loop() {
+        let (notified, subscribers, response) =
+            modifier_subscribe("subscribe-modifiers super,secondary_leader,ctrl", true);
+        assert!(notified);
+        assert!(response.is_empty());
+        let subs = subscribers.lock().unwrap();
+        assert_eq!(subs.len(), 1);
+        let crate::ipc::SubscriptionKind::Modifiers(triggers) = &subs[0].kind else {
+            panic!("expected modifier subscription");
+        };
+        let pairs: Vec<_> = triggers
+            .iter()
+            .map(|t| (t.mask, t.role))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    crate::bindings::modifiers::CTRL,
+                    crate::modifiers::ModifierRole::None,
+                ),
+                (
+                    crate::bindings::modifiers::MOD1,
+                    crate::modifiers::ModifierRole::SecondaryLeader,
+                ),
+                (
+                    crate::bindings::modifiers::MOD4,
+                    crate::modifiers::ModifierRole::Leader,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn subscribe_modifiers_rejects_invalid_names() {
+        for command in [
+            "subscribe-modifiers",
+            "subscribe-modifiers mod2",
+            "subscribe-modifiers super,,ctrl",
+        ] {
+            let (notified, subscribers, response) = modifier_subscribe(command, true);
+            assert!(!notified, "{command}");
+            assert!(subscribers.lock().unwrap().is_empty(), "{command}");
+            assert!(response.starts_with("ERR "), "{command}: {response:?}");
+        }
+    }
+
+    #[test]
+    fn subscribe_modifiers_requires_protocol_v3() {
+        let (notified, subscribers, response) =
+            modifier_subscribe("subscribe-modifiers leader", false);
+        assert!(!notified);
+        assert!(subscribers.lock().unwrap().is_empty());
+        assert!(response.starts_with("ERR "), "{response:?}");
+        assert!(response.contains("v3"), "{response:?}");
     }
 }

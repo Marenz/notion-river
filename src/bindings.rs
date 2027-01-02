@@ -33,7 +33,7 @@ pub mod modifiers {
 /// deliberately omits the locked modifiers CapsLock (2) and NumLock/Mod2
 /// (16), and `Modifiers::from_bits_truncate` strips them at registration:
 /// a "mod2" binding would silently become a binding with no modifier at all.
-fn modifier_bit(name: &str) -> Option<u32> {
+pub(crate) fn modifier_bit(name: &str) -> Option<u32> {
     match name.trim().to_lowercase().as_str() {
         "super" | "mod4" | "logo" => Some(modifiers::MOD4),
         "alt" | "mod1" => Some(modifiers::MOD1),
@@ -136,6 +136,11 @@ impl Leaders {
     /// Modifier mask of the leader, for the move/resize pointer bindings.
     pub fn leader_mask(&self) -> u32 {
         self.leader.mask
+    }
+
+    /// Modifier mask of the secondary leader.
+    pub fn secondary_leader_mask(&self) -> u32 {
+        self.secondary.mask
     }
 
     /// Replace the placeholders in a modifier string, e.g. with leader = "alt",
