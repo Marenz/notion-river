@@ -474,7 +474,12 @@ Each line has the form:
 
 - `state`: `"pressed"` or `"released"`
 - `type`: `"leader"`, `"secondary_leader"`, or `"none"`
-- `key`: canonical modifier name (`shift`, `ctrl`, `alt`, `mod3`, `super`, `mod5`)
+- `key`: canonical modifier name (`shift`, `ctrl`, `alt`, `mod3`, `super`, `mod5`),
+  or a `+`-joined mask such as `ctrl+alt` for a combined trigger
+
+On connect, one initial line is sent per requested trigger with the current
+tracked state (`released` when the state is not known yet or the session is
+locked). This lets consumers resynchronise after reconnecting.
 
 Valid names are the individual modifiers `shift`, `ctrl`/`control`, `alt`/`mod1`,
 `super`/`mod4`/`logo`, `mod3`, and `mod5`, plus the functional names `leader` and
@@ -484,9 +489,25 @@ aliases collapse to the same modifier. For a combined leader such as
 simultaneously, and released when either key is released. A modifier that is
 neither leader nor secondary leader reports type `"none"`.
 
+Modifier events from all seats are merged into one stream without a seat
+identifier, so consumers currently assume a single-seat setup. While the
+session is locked, active triggers receive a synthetic `released` event and
+further modifier events are suppressed until unlock. Only modifiers currently
+requested by a subscriber are watched, so subscribing to `shift` or `ctrl` adds
+a WM manage/render round trip to normal typing. Changing `leader` or
+`secondary_leader` requires a WM restart, not a config reload.
+
 `subscribe-modifiers` requires River's `river_xkb_bindings_v1` protocol v3
 (`modifiers_watch`). On older River builds the command returns an error while
-the rest of the WM continues to work.
+the rest of the WM continues to work. If the subscription fails (for example on
+old River or an invalid modifier name), `notion-ctl` prints the `ERR` line to
+stderr and exits with status 1.
+
+An example Waybar script showing/hiding an overlay while the leader is held is
+installed at
+`/usr/share/notion-river/examples/waybar/toggle-viz-on-leader-held.sh` (source:
+`config-examples/waybar/toggle-viz-on-leader-held.sh`). It tracks visibility
+locally and reconnects after a WM restart.
 
 ## Configuration
 

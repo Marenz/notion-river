@@ -321,7 +321,8 @@ pub struct Seat {
     pub xkb_bindings: HashMap<ObjectId, XkbBindingEntry>,
     pub xkb_seat: Option<RiverXkbBindingsSeatV1>,
     pub last_modifier_watch: u32,
-    /// Authoritative modifier state for this seat.
+    /// Last known state of watched modifier bits for this seat (unknown until
+    /// the first update).
     pub modifier_state: ModifierState,
     pub pointer_bindings: HashMap<ObjectId, PointerBindingEntry>,
     pub pending_action: Action,
@@ -511,38 +512,64 @@ impl WindowManager {
         Ok(())
     }
 
+    /// Union of initialized per-seat masks, or zero while locked. Modifier
+    /// events from multiple seats are merged (single-seat support assumption).
+    fn current_modifier_mask(&self) -> u32 {
+        if self.session_locked {
+            return 0;
+        }
+        self.seats
+            .values()
+            .filter(|seat| seat.modifier_state.initialized)
+            .fold(0u32, |mask, seat| mask | seat.modifier_state.mask)
+    }
+
+    pub fn set_session_locked(&mut self, locked: bool) {
+        if self.session_locked == locked {
+            return;
+        }
+        if locked {
+            let active = self.current_modifier_mask();
+            if let Some(ipc) = self.ipc.as_ref() {
+                ipc.notify_modifiers(active, 0);
+            }
+            for seat in self.seats.values_mut() {
+                seat.modifier_state = ModifierState::default();
+            }
+        }
+        self.session_locked = locked;
+    }
+
     /// Update the watched modifier mask on all seats during a manage cycle.
     ///
-    /// Internal WM features always watch the configured leader masks. IPC
-    /// modifier subscribers extend the watch with their requested modifiers.
-    fn sync_modifier_watch(&mut self, river_xkb: &RiverXkbBindingsV1, qh: &QueueHandle<AppData>) {
+    /// Only masks requested by IPC modifier subscribers are watched. Watching
+    /// causes a modifiers_update and extra manage/render cycle in River, so
+    /// nothing is watched when no subscriber needs it or while locked.
+    fn sync_modifier_watch(&mut self) {
         if !self.modifiers_supported {
             return;
         }
-        let mut desired = self.leaders.leader_mask() | self.leaders.secondary_leader_mask();
-        if let Some(ipc) = self.ipc.as_ref() {
-            let subscriber_mask = ipc
-                .subscribers
-                .lock()
-                .expect("ipc subscribers poisoned")
-                .iter()
-                .filter_map(|sub| match &sub.kind {
-                    crate::ipc::SubscriptionKind::Modifiers(triggers) => {
-                        Some(triggers.iter().fold(0u32, |mask, t| mask | t.mask))
-                    }
-                    _ => None,
+        let desired = if self.session_locked {
+            0
+        } else {
+            self.ipc
+                .as_ref()
+                .map(|ipc| {
+                    crate::ipc::desired_modifier_watch(
+                        &ipc.subscribers.lock().expect("ipc subscribers poisoned"),
+                    )
                 })
-                .fold(0u32, |a, b| a | b);
-            desired |= subscriber_mask;
+                .unwrap_or(0)
+        };
+        let current_mask = self.current_modifier_mask();
+        if let Some(ipc) = self.ipc.as_ref() {
+            ipc.flush_modifier_initial_states(current_mask);
         }
         for seat in self.seats.values_mut() {
-            if seat.xkb_seat.is_none() {
-                seat.xkb_seat = Some(river_xkb.get_seat(&seat.proxy, qh, seat.proxy.id()));
-            }
-            if seat.last_modifier_watch != desired {
-                if let Some(xkb_seat) = seat.xkb_seat.as_ref() {
-                    xkb_seat.modifiers_watch(Modifiers::from_bits_truncate(desired));
-                }
+            if seat.last_modifier_watch != desired
+                && let Some(xkb_seat) = seat.xkb_seat.as_ref()
+            {
+                xkb_seat.modifiers_watch(Modifiers::from_bits_truncate(desired));
                 seat.last_modifier_watch = desired;
             }
         }
@@ -550,38 +577,16 @@ impl WindowManager {
 
     /// Record a modifier update for the originating seat and deliver it to IPC.
     pub fn handle_modifiers_update(&mut self, seat_id: &ObjectId, old: u32, new: u32) {
+        if self.session_locked {
+            return;
+        }
         let Some(seat) = self.seats.get_mut(seat_id) else {
             return;
         };
-        seat.modifier_state.update(new);
-        if old == new {
-            return;
-        }
+        let previous = seat.modifier_state.apply_update(old, new);
         if let Some(ipc) = self.ipc.as_ref() {
-            ipc.notify_modifiers(old, new);
+            ipc.notify_modifiers(previous, new);
         }
-    }
-
-    /// Current modifier state for one seat.
-    #[allow(dead_code)] // For future internal modifier-driven features.
-    pub fn modifier_state(&self, seat_id: &ObjectId) -> Option<ModifierState> {
-        self.seats.get(seat_id).map(|seat| seat.modifier_state)
-    }
-
-    /// Whether the configured leader is active on any seat.
-    #[allow(dead_code)] // For future internal modifier-driven features.
-    pub fn leader_active(&self) -> bool {
-        self.seats
-            .values()
-            .any(|seat| seat.modifier_state.leader_active(&self.leaders))
-    }
-
-    /// Whether the configured secondary leader is active on any seat.
-    #[allow(dead_code)] // For future internal modifier-driven features.
-    pub fn secondary_leader_active(&self) -> bool {
-        self.seats
-            .values()
-            .any(|seat| seat.modifier_state.secondary_leader_active(&self.leaders))
     }
 
     /// Whether any seat currently has keyboard focus on a layer-shell surface.
@@ -624,7 +629,7 @@ impl WindowManager {
         self.sync_window_titles();
         self.init_new_windows();
         self.init_new_seats(river_xkb, qh);
-        self.sync_modifier_watch(river_xkb, qh);
+        self.sync_modifier_watch();
         let t_init = manage_t0.elapsed();
 
         // Check if any keyboard action is pending (before handle_pending_actions consumes it)
@@ -1819,6 +1824,7 @@ impl WindowManager {
                 );
             }
 
+            seat.xkb_seat = Some(river_xkb.get_seat(&seat.proxy, qh, seat.proxy.id()));
             seat.new = false;
             self.last_applied_binding_mode = None;
         }
@@ -3811,29 +3817,107 @@ mod tests {
         );
     }
 
+    fn attach_modifier_subscriber(
+        wm: &mut WindowManager,
+        triggers: Vec<crate::modifiers::ModifierTrigger>,
+        needs_initial_state: bool,
+    ) -> std::os::unix::net::UnixStream {
+        if wm.ipc.is_none() {
+            wm.ipc = Some(crate::ipc::IpcState::new());
+        }
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.set_nonblocking(true).unwrap();
+        wm.ipc
+            .as_ref()
+            .unwrap()
+            .subscribers
+            .lock()
+            .unwrap()
+            .push(crate::ipc::Subscriber {
+                stream: server,
+                kind: crate::ipc::SubscriptionKind::Modifiers(triggers),
+                last_json: String::new(),
+                needs_initial_state,
+            });
+        client
+    }
+
+    fn modifier_trigger(
+        mask: u32,
+        role: crate::modifiers::ModifierRole,
+    ) -> crate::modifiers::ModifierTrigger {
+        crate::modifiers::ModifierTrigger { mask, role }
+    }
+
+    fn read_json_line(
+        reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    ) -> serde_json::Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
     #[test]
-    fn modifier_state_is_tracked_without_ipc_subscribers() {
+    fn modifier_state_uses_tracked_mask_and_lock_releases_and_suppresses() {
+        use crate::bindings::modifiers::{MOD1, MOD4};
+        use crate::modifiers::{ModifierRole, ModifierState};
+        use std::io::BufRead;
+
         let mut wm = WindowManager::new(Config::default());
         let seat_id = insert_inert_seat(&mut wm, SeatOp::None, false);
-        assert!(wm.ipc.is_none());
-        assert!(!wm.leader_active());
-        assert!(!wm.secondary_leader_active());
-
-        wm.handle_modifiers_update(&seat_id, 0, crate::bindings::modifiers::MOD4);
-        assert_eq!(wm.modifier_state(&seat_id).unwrap().mask, crate::bindings::modifiers::MOD4);
-        assert!(wm.leader_active());
-        assert!(!wm.secondary_leader_active());
-
-        wm.handle_modifiers_update(
-            &seat_id,
-            crate::bindings::modifiers::MOD4,
-            crate::bindings::modifiers::MOD1,
+        let client = attach_modifier_subscriber(
+            &mut wm,
+            vec![
+                modifier_trigger(MOD4, ModifierRole::Leader),
+                modifier_trigger(MOD1, ModifierRole::SecondaryLeader),
+            ],
+            false,
         );
-        assert!(!wm.leader_active());
-        assert!(wm.secondary_leader_active());
+        let mut reader = std::io::BufReader::new(client);
 
-        wm.handle_modifiers_update(&seat_id, crate::bindings::modifiers::MOD1, 0);
-        assert!(!wm.leader_active());
-        assert!(!wm.secondary_leader_active());
+        wm.handle_modifiers_update(&seat_id, 0, MOD4);
+        assert_eq!(read_json_line(&mut reader)["state"], "pressed");
+
+        // After tracking returns to 0, a coalesced stale old=super update
+        // must not emit a phantom release.
+        wm.handle_modifiers_update(&seat_id, MOD4, 0);
+        assert_eq!(read_json_line(&mut reader)["state"], "released");
+        wm.handle_modifiers_update(&seat_id, MOD4, 0);
+        let mut unexpected = String::new();
+        assert!(reader.read_line(&mut unexpected).is_err());
+
+        wm.handle_modifiers_update(&seat_id, 0, MOD4);
+        assert_eq!(read_json_line(&mut reader)["state"], "pressed");
+
+        wm.set_session_locked(true);
+        assert_eq!(read_json_line(&mut reader)["state"], "released");
+        assert_eq!(wm.seats[&seat_id].modifier_state, ModifierState::default());
+
+        // Updates are ignored while locked.
+        wm.handle_modifiers_update(&seat_id, 0, MOD4);
+        let mut suppressed = String::new();
+        assert!(reader.read_line(&mut suppressed).is_err());
+        assert_eq!(wm.seats[&seat_id].modifier_state, ModifierState::default());
+    }
+
+    #[test]
+    fn subscribe_while_locked_reports_released() {
+        use crate::bindings::modifiers::MOD4;
+        use crate::modifiers::ModifierRole;
+
+        let mut wm = WindowManager::new(Config::default());
+        wm.modifiers_supported = true;
+        wm.set_session_locked(true);
+        let client = attach_modifier_subscriber(
+            &mut wm,
+            vec![modifier_trigger(MOD4, ModifierRole::Leader)],
+            true,
+        );
+        let mut reader = std::io::BufReader::new(client);
+
+        wm.sync_modifier_watch();
+        assert_eq!(read_json_line(&mut reader)["state"], "released");
     }
 }

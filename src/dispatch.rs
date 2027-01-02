@@ -535,12 +535,12 @@ impl Dispatch<RiverWindowManagerV1, ()> for AppData {
             }
             Event::SessionLocked => {
                 log::info!("Session locked — disabling WM keybindings");
-                state.wm.session_locked = true;
+                state.wm.set_session_locked(true);
                 proxy.manage_dirty();
             }
             Event::SessionUnlocked => {
                 log::info!("Session unlocked — restoring WM keybindings");
-                state.wm.session_locked = false;
+                state.wm.set_session_locked(false);
                 proxy.manage_dirty();
             }
             Event::Window { id } => {
@@ -1342,17 +1342,14 @@ impl Dispatch<RiverXkbBindingsSeatV1, ObjectId> for AppData {
         _qh: &QueueHandle<Self>,
     ) {
         use crate::protocol::river_xkb_bindings_seat_v1::Event;
-        match event {
-            Event::ModifiersUpdate { old, new } => {
-                let bits = |mods: wayland_client::WEnum<Modifiers>| match mods {
-                    wayland_client::WEnum::Value(v) => v.bits(),
-                    wayland_client::WEnum::Unknown(raw) => raw,
-                };
-                state
-                    .wm
-                    .handle_modifiers_update(data, bits(old), bits(new));
-            }
-            _ => {}
+        if let Event::ModifiersUpdate { old, new } = event {
+            let bits = |mods: wayland_client::WEnum<Modifiers>| match mods {
+                wayland_client::WEnum::Value(v) => v.bits(),
+                wayland_client::WEnum::Unknown(raw) => raw,
+            };
+            state
+                .wm
+                .handle_modifiers_update(data, bits(old), bits(new));
         }
     }
 }

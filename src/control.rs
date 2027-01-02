@@ -325,6 +325,7 @@ fn handle_client(
             stream,
             kind,
             last_json: String::new(),
+            needs_initial_state: is_modifier_sub,
         });
         if is_modifier_sub {
             log::info!("New modifier subscriber connected");

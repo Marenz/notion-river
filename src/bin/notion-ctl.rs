@@ -43,8 +43,13 @@ fn main() {
         || args[0] == "subscribe-modifiers";
 
     let cmd = match args[0].as_str() {
-        "list-windows" | "list-workspaces" | "subscribe-workspaces" | "save-monitors"
-        | "forget-monitors" | "toggle-floating-split" | "get-log-level" => {
+        "list-windows"
+        | "list-workspaces"
+        | "subscribe-workspaces"
+        | "save-monitors"
+        | "forget-monitors"
+        | "toggle-floating-split"
+        | "get-log-level" => {
             if args.len() != 1 {
                 usage();
                 std::process::exit(2);
@@ -161,11 +166,20 @@ fn main() {
 
     let mut stdout = std::io::stdout().lock();
     if is_subscribe {
-        // Streaming mode: read and print lines as they arrive.
+        // Streaming mode: read and print lines as they arrive. An ERR reply
+        // on the first line is a subscription failure, not an event.
         let reader = BufReader::new(stream);
+        let mut first = true;
         for line in reader.lines() {
             match line {
                 Ok(line) => {
+                    if first {
+                        first = false;
+                        if is_subscribe_error(&line) {
+                            eprintln!("{line}");
+                            std::process::exit(1);
+                        }
+                    }
                     if writeln!(stdout, "{line}").is_err() || stdout.flush().is_err() {
                         break;
                     }
@@ -194,5 +208,22 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn is_subscribe_error(line: &str) -> bool {
+    line.trim_start().starts_with("ERR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscribe_error_lines_are_detected() {
+        assert!(is_subscribe_error("ERR unknown modifier 'hyper'"));
+        assert!(is_subscribe_error("  ERR missing modifier name"));
+        assert!(!is_subscribe_error("{\"state\":\"pressed\"}"));
+        assert!(!is_subscribe_error("ERR"));
     }
 }

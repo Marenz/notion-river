@@ -1,16 +1,29 @@
 #!/bin/bash
 #
-# For the specific example behavior I'm going for, add to ~/.config/waybar/config.jsonc:
+# Show a hidden Waybar overlay while the leader modifier is held.
+#
+# Add to ~/.config/waybar/config.jsonc:
 #
 # "mode": "overlay",
 # "start_hidden": true,
+#
+# This example ships at
+# /usr/share/notion-river/examples/waybar/toggle-viz-on-leader-held.sh
 
-notion-ctl subscribe-modifiers leader |
-while IFS= read -r event; do
-    # XXX: I just realized these two lines are redundant, but they are a useful
-    # guide to how to do more interesting stuff
-    #
-    # type=$(jq -r '.type' <<< "$event")
-    # [[ "$type" != "leader" ]] && continue
-    pkill -SIGUSR1 waybar
+visible=false
+
+while true; do
+    while IFS= read -r event; do
+        state=$(jq -r '.state // empty' <<< "$event" 2>/dev/null) || continue
+        case "$state" in
+            pressed) want=true ;;
+            released) want=false ;;
+            *) continue ;;
+        esac
+        if [[ "$want" != "$visible" ]]; then
+            visible=$want
+            pkill -x -USR1 waybar || true
+        fi
+    done < <(notion-ctl subscribe-modifiers leader 2>/dev/null)
+    sleep 1
 done

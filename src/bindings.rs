@@ -123,21 +123,14 @@ impl Default for Leaders {
 
 impl Leaders {
     pub fn from_config(config: &Config) -> Self {
-        let leaders = Self {
+        Self {
             leader: Leader::from_config(LEADER, config.leader(), DEFAULT_LEADER),
             secondary: Leader::from_config(
                 SECONDARY_LEADER,
                 config.secondary_leader(),
                 DEFAULT_SECONDARY_LEADER,
             ),
-        };
-        if leaders.leader.mask == leaders.secondary.mask {
-            log::error!(
-                "leader and secondary_leader both resolve to \"{}\"; configure distinct leader modifiers",
-                leaders.leader.modifiers
-            );
         }
-        leaders
     }
 
     /// Modifier mask of the leader, for the move/resize pointer bindings.

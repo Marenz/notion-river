@@ -47,6 +47,7 @@ jobs:
             config-examples/notion-cycle-workspace \
             config-examples/river-init \
             config-examples/autostart
+          shellcheck config-examples/waybar/toggle-viz-on-leader-held.sh
 
       - name: Test
         env:

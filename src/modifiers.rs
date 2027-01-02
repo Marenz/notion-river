@@ -1,8 +1,8 @@
-//! Modifier naming, subscription parsing, transition evaluation, and state.
+//! Modifier naming, subscription parsing, transition evaluation, and watched-bit state.
 //!
-//! Modifier state is tracked for every seat by the window manager itself, so
-//! internal features can react to leader presses even when no IPC subscriber
-//! is connected. IPC modifier subscriptions are one consumer of these events.
+//! River only reports changes for modifiers that are currently watched and
+//! sends no initial modifier state. Per-seat state is therefore only known for
+//! watched bits and remains unknown until the first update.
 
 use serde::Serialize;
 
@@ -43,7 +43,7 @@ pub fn modifier_mask_name(mask: u32) -> String {
 }
 
 /// Role assigned to a modifier trigger in a subscription event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModifierRole {
     Leader,
     SecondaryLeader,
@@ -130,17 +130,36 @@ pub fn parse_modifier_subscription(
         }
     }
 
-    triggers.sort_by_key(|t| (t.mask, t.role));
+    triggers.sort_by_key(|t| (t.mask, role_priority(t.role)));
     Ok(triggers)
+}
+
+/// Higher-priority role wins when the same modifier mask is requested more than
+/// once (for example `super,leader`).
+fn role_priority(role: ModifierRole) -> u8 {
+    match role {
+        ModifierRole::Leader => 0,
+        ModifierRole::SecondaryLeader => 1,
+        ModifierRole::None => 2,
+    }
 }
 
 fn add_modifier_trigger(triggers: &mut Vec<ModifierTrigger>, trigger: ModifierTrigger) {
     if let Some(existing) = triggers.iter_mut().find(|t| t.mask == trigger.mask) {
-        if trigger.role < existing.role {
+        if role_priority(trigger.role) < role_priority(existing.role) {
             existing.role = trigger.role;
         }
     } else {
         triggers.push(trigger);
+    }
+}
+
+/// Build an event for a trigger in the given active state.
+fn modifier_event(trigger: &ModifierTrigger, active: bool) -> ModifierEvent {
+    ModifierEvent {
+        state: if active { "pressed" } else { "released" },
+        kind: trigger.role.as_str(),
+        key: modifier_mask_name(trigger.mask),
     }
 }
 
@@ -160,46 +179,40 @@ pub fn modifier_transitions(
         if was_active == is_active {
             continue;
         }
-        events.push(ModifierEvent {
-            state: if is_active { "pressed" } else { "released" },
-            kind: trigger.role.as_str(),
-            key: modifier_mask_name(trigger.mask),
-        });
+        events.push(modifier_event(trigger, is_active));
     }
     events
 }
 
-/// Authoritative modifier state for one seat.
+/// Current-state events emitted once when a modifier subscriber connects.
+pub fn modifier_state_events(mask: u32, triggers: &[ModifierTrigger]) -> Vec<ModifierEvent> {
+    triggers
+        .iter()
+        .filter(|trigger| trigger.mask != 0)
+        .map(|trigger| modifier_event(trigger, mask & trigger.mask == trigger.mask))
+        .collect()
+}
+
+/// Last known state of the watched modifier bits for one seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModifierState {
-    /// Current active modifier mask as reported by River.
+    /// Last mask reported by River for watched bits (unknown until initialized).
     pub mask: u32,
-    /// Whether at least one modifier update has been received for this seat.
+    /// Whether a River modifier update has been received for this seat.
     pub initialized: bool,
 }
 
-#[allow(dead_code)] // Helpers for future internal modifier-driven features.
 impl ModifierState {
-    /// Record a River modifier update and return the resulting state.
-    pub fn update(&mut self, new: u32) {
+    /// Apply a River update and return the previous mask to diff from.
+    ///
+    /// River coalesces updates and only reports watched bits, so ongoing
+    /// transitions must be derived from the tracked mask rather than River's
+    /// `old` value. On the first update, `old` is the only available baseline.
+    pub fn apply_update(&mut self, old: u32, new: u32) -> u32 {
+        let previous = if self.initialized { self.mask } else { old };
         self.mask = new;
         self.initialized = true;
-    }
-
-    /// Whether all bits in `mask` are currently active. A combined trigger such
-    /// as `ctrl+alt` is active only while every component key is held.
-    pub fn is_active(&self, mask: u32) -> bool {
-        self.initialized && mask != 0 && self.mask & mask == mask
-    }
-
-    /// Whether the configured leader is currently active.
-    pub fn leader_active(&self, leaders: &Leaders) -> bool {
-        self.is_active(leaders.leader_mask())
-    }
-
-    /// Whether the configured secondary leader is currently active.
-    pub fn secondary_leader_active(&self, leaders: &Leaders) -> bool {
-        self.is_active(leaders.secondary_leader_mask())
+        previous
     }
 }
 
@@ -406,26 +419,87 @@ mod tests {
     }
 
     #[test]
-    fn modifier_state_tracks_combined_leader_and_requires_initialization() {
-        let cfg = config(
-            r#"
-            active_profile = "notion"
-            leader = "ctrl+alt"
-            secondary_leader = "super"
-            "#,
+    fn duplicate_modifier_uses_explicit_role_priority() {
+        let leaders = Leaders::default();
+        let first = parse_modifier_subscription("super,leader", &leaders).unwrap();
+        let second = parse_modifier_subscription("leader,super", &leaders).unwrap();
+        assert_eq!(
+            first,
+            vec![ModifierTrigger {
+                mask: modifiers::MOD4,
+                role: ModifierRole::Leader,
+            }]
         );
-        let leaders = Leaders::from_config(&cfg);
-        let mut state = ModifierState::default();
-        assert!(!state.leader_active(&leaders));
+        assert_eq!(first, second);
+    }
 
-        state.update(modifiers::CTRL);
-        assert!(!state.leader_active(&leaders));
-        state.update(modifiers::CTRL | modifiers::MOD1);
-        assert!(state.leader_active(&leaders));
-        assert!(!state.secondary_leader_active(&leaders));
-        state.update(modifiers::CTRL);
-        assert!(!state.leader_active(&leaders));
-        state.update(modifiers::MOD4);
-        assert!(state.secondary_leader_active(&leaders));
+    #[test]
+    fn modifier_state_events_report_current_press_or_release() {
+        let triggers = [
+            ModifierTrigger {
+                mask: modifiers::MOD4,
+                role: ModifierRole::Leader,
+            },
+            ModifierTrigger {
+                mask: modifiers::CTRL,
+                role: ModifierRole::None,
+            },
+        ];
+        assert_eq!(
+            modifier_state_events(modifiers::MOD4, &triggers),
+            vec![
+                ModifierEvent {
+                    state: "pressed",
+                    kind: "leader",
+                    key: "super".to_string(),
+                },
+                ModifierEvent {
+                    state: "released",
+                    kind: "none",
+                    key: "ctrl".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn transitions_use_tracked_state_not_river_old() {
+        let trigger = ModifierTrigger {
+            mask: modifiers::MOD4,
+            role: ModifierRole::Leader,
+        };
+
+        // The first update initialises from River's old baseline.
+        let mut state = ModifierState::default();
+        let previous = state.apply_update(0, modifiers::MOD4);
+        assert_eq!(previous, 0);
+        assert_eq!(
+            modifier_transitions(previous, modifiers::MOD4, &[trigger]),
+            vec![ModifierEvent {
+                state: "pressed",
+                kind: "leader",
+                key: "super".to_string(),
+            }]
+        );
+
+        // The normal release diffs the tracked super mask down to 0.
+        let previous = state.apply_update(modifiers::MOD4, 0);
+        assert_eq!(previous, modifiers::MOD4);
+        assert_eq!(state.mask, 0);
+        assert_eq!(
+            modifier_transitions(previous, 0, &[trigger]),
+            vec![ModifierEvent {
+                state: "released",
+                kind: "leader",
+                key: "super".to_string(),
+            }]
+        );
+
+        // A coalesced Super tap arrives as old=super,new=0 after the tracked
+        // state is already released. It must not emit a phantom release:
+        // the tracked baseline is 0, not River's stale old=super.
+        let previous = state.apply_update(modifiers::MOD4, 0);
+        assert_eq!(previous, 0);
+        assert!(modifier_transitions(previous, 0, &[trigger]).is_empty());
     }
 }

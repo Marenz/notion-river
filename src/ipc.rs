@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::config::AppearanceConfig;
-use crate::modifiers::{modifier_transitions, ModifierTrigger};
+use crate::modifiers::{ModifierTrigger, modifier_state_events, modifier_transitions};
 use crate::workspace::WorkspaceManager;
 
 fn ipc_path() -> PathBuf {
@@ -53,6 +53,34 @@ pub struct Subscriber {
     pub kind: SubscriptionKind,
     /// Last JSON sent to this subscriber (for dedup).
     pub last_json: String,
+    /// Modifier subscribers receive one current-state line per trigger first.
+    pub needs_initial_state: bool,
+}
+
+/// Union of the modifier masks requested by connected modifier subscribers.
+pub fn desired_modifier_watch(subscribers: &[Subscriber]) -> u32 {
+    subscribers
+        .iter()
+        .filter_map(|sub| match &sub.kind {
+            SubscriptionKind::Modifiers(triggers) => {
+                Some(triggers.iter().fold(0u32, |mask, t| mask | t.mask))
+            }
+            _ => None,
+        })
+        .fold(0u32, |a, b| a | b)
+}
+
+fn send_modifier_events(sub: &mut Subscriber, events: &[crate::modifiers::ModifierEvent]) -> bool {
+    for event in events {
+        let Ok(json) = serde_json::to_string(event) else {
+            continue;
+        };
+        if let Err(e) = sub.stream.write_all(format!("{json}\n").as_bytes()) {
+            log::debug!("Dropping modifier IPC subscriber after write error: {e}");
+            return false;
+        }
+    }
+    true
 }
 
 /// IPC state.
@@ -88,7 +116,10 @@ fn workspace_state_key(workspaces: &WorkspaceManager) -> String {
         key.push_str(&format!(
             "{}:{}:{}:{};",
             ws.name,
-            ws.preferred_output.first().map(String::as_str).unwrap_or(""),
+            ws.preferred_output
+                .first()
+                .map(String::as_str)
+                .unwrap_or(""),
             vis,
             u8::from(has_windows)
         ));
@@ -153,21 +184,47 @@ impl IpcState {
         });
     }
 
+    /// Send one current-state line per requested trigger to newly connected
+    /// modifier subscribers. `mask` must already be zeroed while locked.
+    pub fn flush_modifier_initial_states(&self, mask: u32) {
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain_mut(|sub| {
+            if !sub.needs_initial_state {
+                return true;
+            }
+            let events = match &sub.kind {
+                SubscriptionKind::Modifiers(triggers) => modifier_state_events(mask, triggers),
+                _ => return true,
+            };
+            if !send_modifier_events(sub, &events) {
+                return false;
+            }
+            sub.needs_initial_state = false;
+            true
+        });
+    }
+
     /// Send modifier transitions to matching modifier subscribers.
     pub fn notify_modifiers(&self, old: u32, new: u32) {
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain_mut(|sub| {
-            let SubscriptionKind::Modifiers(triggers) = &sub.kind else {
-                return true;
-            };
-            for event in modifier_transitions(old, new, triggers) {
-                let Ok(json) = serde_json::to_string(&event) else {
-                    continue;
+            let needs_initial = sub.needs_initial_state;
+            let events = {
+                let SubscriptionKind::Modifiers(triggers) = &sub.kind else {
+                    return true;
                 };
-                if let Err(e) = sub.stream.write_all(format!("{json}\n").as_bytes()) {
-                    log::debug!("Dropping modifier IPC subscriber after write error: {e}");
-                    return false;
+                let mut events = Vec::new();
+                if needs_initial {
+                    events.extend(modifier_state_events(old, triggers));
                 }
+                events.extend(modifier_transitions(old, new, triggers));
+                events
+            };
+            if !send_modifier_events(sub, &events) {
+                return false;
+            }
+            if needs_initial {
+                sub.needs_initial_state = false;
             }
             true
         });
@@ -443,6 +500,7 @@ mod tests {
                         ModifierRole::Leader,
                     )]),
                     last_json: String::new(),
+                    needs_initial_state: false,
                 },
                 Subscriber {
                     stream: server2,
@@ -451,6 +509,7 @@ mod tests {
                         ModifierRole::None,
                     )]),
                     last_json: String::new(),
+                    needs_initial_state: false,
                 },
             ])),
         };
@@ -465,10 +524,108 @@ mod tests {
         assert_eq!(value["key"], "super");
 
         let mut buf = [0u8; 1];
-        assert_eq!(client2.read(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            client2.read(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
 
         drop(client1);
         ipc.notify_modifiers(modifiers::MOD4, 0);
         assert_eq!(ipc.subscribers.lock().unwrap().len(), 1);
+    }
+
+    fn make_subscriber(stream: UnixStream, kind: SubscriptionKind) -> Subscriber {
+        let needs_initial_state = matches!(kind, SubscriptionKind::Modifiers(_));
+        Subscriber {
+            stream,
+            kind,
+            last_json: String::new(),
+            needs_initial_state,
+        }
+    }
+
+    #[test]
+    fn desired_modifier_watch_unions_and_shrinks_with_subscribers() {
+        assert_eq!(desired_modifier_watch(&[]), 0);
+        let (client1, server1) = UnixStream::pair().unwrap();
+        let (client2, server2) = UnixStream::pair().unwrap();
+        let (client3, server3) = UnixStream::pair().unwrap();
+        let mut subs = vec![
+            make_subscriber(
+                server1,
+                SubscriptionKind::Modifiers(vec![trigger(modifiers::MOD4, ModifierRole::Leader)]),
+            ),
+            make_subscriber(
+                server2,
+                SubscriptionKind::Modifiers(vec![
+                    trigger(modifiers::CTRL, ModifierRole::None),
+                    trigger(modifiers::MOD1, ModifierRole::SecondaryLeader),
+                ]),
+            ),
+            make_subscriber(server3, SubscriptionKind::AllWorkspaces),
+        ];
+        assert_eq!(
+            desired_modifier_watch(&subs),
+            modifiers::MOD4 | modifiers::CTRL | modifiers::MOD1
+        );
+
+        subs.remove(0);
+        assert_eq!(
+            desired_modifier_watch(&subs),
+            modifiers::CTRL | modifiers::MOD1
+        );
+        subs.retain(|s| !matches!(s.kind, SubscriptionKind::Modifiers(_)));
+        assert_eq!(desired_modifier_watch(&subs), 0);
+
+        drop((client1, client2, client3));
+    }
+
+    #[test]
+    fn initial_modifier_state_is_sent_before_transitions() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let ipc = IpcState {
+            path: PathBuf::from("/tmp/unused"),
+            last_json: String::new(),
+            last_state_key: String::new(),
+            subscribers: Arc::new(Mutex::new(vec![make_subscriber(
+                server,
+                SubscriptionKind::Modifiers(vec![
+                    trigger(modifiers::MOD4, ModifierRole::Leader),
+                    trigger(modifiers::CTRL, ModifierRole::None),
+                ]),
+            )])),
+        };
+
+        ipc.flush_modifier_initial_states(modifiers::MOD4);
+        let mut reader = BufReader::new(&mut client);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["state"], "pressed");
+        assert_eq!(value["key"], "super");
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["state"], "released");
+        assert_eq!(value["key"], "ctrl");
+
+        // A new subscriber gets its initial state before any live transition.
+        let (mut client2, server2) = UnixStream::pair().unwrap();
+        server2.set_nonblocking(true).unwrap();
+        ipc.subscribers.lock().unwrap().push(make_subscriber(
+            server2,
+            SubscriptionKind::Modifiers(vec![trigger(modifiers::MOD4, ModifierRole::Leader)]),
+        ));
+        ipc.notify_modifiers(0, modifiers::MOD4);
+        let mut reader2 = BufReader::new(&mut client2);
+        line.clear();
+        reader2.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["state"], "released");
+        line.clear();
+        reader2.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["state"], "pressed");
     }
 }
