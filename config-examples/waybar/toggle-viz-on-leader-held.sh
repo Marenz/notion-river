@@ -6,24 +6,22 @@
 #
 # "mode": "overlay",
 # "start_hidden": true,
+# "on-sigusr1": "hide",
+# "on-sigusr2": "show",
 #
 # This example ships at
 # /usr/share/notion-river/examples/waybar/toggle-viz-on-leader-held.sh
 
-visible=false
-
-while true; do
-    while IFS= read -r event; do
-        state=$(jq -r '.state // empty' <<< "$event" 2>/dev/null) || continue
-        case "$state" in
-            pressed) want=true ;;
-            released) want=false ;;
-            *) continue ;;
-        esac
-        if [[ "$want" != "$visible" ]]; then
-            visible=$want
+notion-ctl subscribe-modifiers leader |
+while IFS= read -r event; do
+    state=$(jq -r '.state // empty' <<< "$event" 2>/dev/null) || continue
+    case "$state" in
+        pressed)
+            pkill -x -USR2 waybar || true
+            ;;
+        released)
             pkill -x -USR1 waybar || true
-        fi
-    done < <(notion-ctl subscribe-modifiers leader 2>/dev/null)
-    sleep 1
+            ;;
+        *) continue ;;
+    esac
 done
